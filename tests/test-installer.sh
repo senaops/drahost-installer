@@ -894,11 +894,53 @@ t_restore_requires_confirmation_and_rolls_back() {
 }
 
 # ---------------------------------------------------------------------------
+# Bootstrap / re-exec path (no network: uses DRAHOST_BOOTSTRAP_TARBALL)
+# ---------------------------------------------------------------------------
+t_bootstrap_reexec_sets_root_dir() {
+    local copy="${TEST_TMP}/installer-copy" out rc
+    mkdir -p "$copy"
+    cp -a "${REPO_ROOT}/install.sh" "${REPO_ROOT}/VERSION" "${REPO_ROOT}/config" \
+          "${REPO_ROOT}/lib" "${REPO_ROOT}/modules" "${REPO_ROOT}/assets" "$copy/"
+    rc=0
+    out=$(env -u DRAHOST_ROOT_DIR -u DRAHOST_BOOTSTRAPPED DRAHOST_BOOTSTRAPPED=1 \
+        bash "${copy}/install.sh" --version 2>&1) || rc=$?
+    assert_eq "0" "$rc" "bootstrapped re-exec exits 0 without DRAHOST_ROOT_DIR"
+    assert_eq "DraHost Installer v${DRAHOST_VERSION}" "$out" "bootstrapped re-exec finds its root dir"
+
+    # Full bootstrap from process substitution with a local tarball fixture,
+    # matching the public one-command invocation (no network needed).
+    local stage="${TEST_TMP}/stage" tarfile="${TEST_TMP}/bootstrap.tar.gz"
+    local target="${TEST_TMP}/opt/installer"
+    mkdir -p "${stage}/drahost-installer"
+    cp -a "${REPO_ROOT}/install.sh" "${REPO_ROOT}/VERSION" "${REPO_ROOT}/config" \
+          "${REPO_ROOT}/lib" "${REPO_ROOT}/modules" "${REPO_ROOT}/assets" \
+          "${stage}/drahost-installer/"
+    tar -czf "$tarfile" -C "$stage" drahost-installer
+    rc=0
+    out=$(env -u DRAHOST_ROOT_DIR -u DRAHOST_BOOTSTRAPPED \
+        DRAHOST_BOOTSTRAP_TARBALL="$tarfile" DRAHOST_INSTALLER_DIR="$target" \
+        bash <(cat "${REPO_ROOT}/install.sh") --version 2>&1) || rc=$?
+    assert_eq "0" "$rc" "process-substitution bootstrap exits 0"
+    assert_contains "$out" "DraHost Installer v${DRAHOST_VERSION}" "bootstrap re-exec prints installer version"
+    assert_file_exists "${target}/install.sh" "bootstrap installed install.sh into target dir"
+    assert_file_exists "${target}/VERSION" "bootstrap installed VERSION into target dir"
+
+    # A second bootstrap keeps the previous copy at <target>.prev.
+    rc=0
+    out=$(env -u DRAHOST_ROOT_DIR -u DRAHOST_BOOTSTRAPPED \
+        DRAHOST_BOOTSTRAP_TARBALL="$tarfile" DRAHOST_INSTALLER_DIR="$target" \
+        bash <(cat "${REPO_ROOT}/install.sh") --version 2>&1) || rc=$?
+    assert_eq "0" "$rc" "second bootstrap exits 0"
+    assert_file_exists "${target}.prev/install.sh" "previous installer copy kept at .prev"
+}
+
+# ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------
 run_test "bash -n, ShellCheck errors, PHP/Python syntax checks" t_syntax_and_static_checks
 run_test "required project tree and pinned versions" t_required_tree_and_pinned_versions
 run_test "install.sh --version / --help / unknown option / missing values" t_cli_direct_modes
+run_test "process-substitution bootstrap and re-exec find the installer root" t_bootstrap_reexec_sets_root_dir
 run_test "parse_cli flags and modes" t_parse_cli_flags
 run_test "config file loader never evals and ignores protected keys" t_config_file_no_eval_and_protected_keys
 run_test "config_init env overrides beat file values" t_config_env_override_precedence

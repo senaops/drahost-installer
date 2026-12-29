@@ -88,6 +88,8 @@ _drahost_bootstrap() {
         cp -a "${root}/." "${target}/"
     fi
     chmod 755 "${target}/install.sh"
+    DRAHOST_ROOT_DIR="$target"
+    export DRAHOST_ROOT_DIR
     export DRAHOST_BOOTSTRAPPED=1
     exec bash "${target}/install.sh" "$@"
 }
@@ -99,7 +101,18 @@ fi
 # ===========================================================================
 # Real entry point
 # ===========================================================================
-DRAHOST_VERSION_RAW=$(tr -d '[:space:]' < "${DRAHOST_ROOT_DIR}/VERSION" 2>/dev/null || echo "0.0.0-dev")
+# Fallback when re-executed with DRAHOST_BOOTSTRAPPED=1 but without an
+# exported DRAHOST_ROOT_DIR (for example a manual exec of the copied tree).
+if [[ -z "${DRAHOST_ROOT_DIR:-}" ]]; then
+    _drahost_self_dir=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)
+    if [[ -n "$_drahost_self_dir" && -f "${_drahost_self_dir}/VERSION" ]]; then
+        DRAHOST_ROOT_DIR="$_drahost_self_dir"
+        export DRAHOST_ROOT_DIR
+    fi
+    unset _drahost_self_dir
+fi
+
+DRAHOST_VERSION_RAW=$(tr -d '[:space:]' < "${DRAHOST_ROOT_DIR:-.}/VERSION" 2>/dev/null || echo "0.0.0-dev")
 DRAHOST_VERSION="${DRAHOST_VERSION_RAW:-0.0.0-dev}"
 export DRAHOST_VERSION
 
