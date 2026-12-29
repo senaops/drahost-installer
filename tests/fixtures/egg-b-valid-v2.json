@@ -1,0 +1,11 @@
+{
+  "meta": {"version": "PTDL_v2"},
+  "name": "Velocity",
+  "author": "eggs@example.com",
+  "description": "Velocity proxy",
+  "docker_images": {"Java 17": "ghcr.io/pterodactyl/yolks:java_17"},
+  "startup": "java -jar velocity.jar",
+  "config": {"files": "{}", "startup": "{\"done\": \"Listening\"}", "logs": "{}", "stop": "^C"},
+  "scripts": {"installation": {"script": "echo v2", "container": "alpine", "entrypoint": "ash"}},
+  "variables": []
+}

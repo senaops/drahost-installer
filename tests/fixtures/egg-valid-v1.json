@@ -1,0 +1,17 @@
+{
+  "meta": {"version": "PTDL_v1"},
+  "name": "Vanilla V1",
+  "author": "eggs@example.com",
+  "description": "Legacy format egg",
+  "image": "quay.io/pterodactyl/core:java",
+  "images": ["quay.io/pterodactyl/core:java", "quay.io/pterodactyl/core:java-11"],
+  "startup": "java -jar server.jar",
+  "config": {
+    "files": "{}",
+    "startup": "{\"done\": \"Done\"}",
+    "logs": "{}",
+    "stop": "^C"
+  },
+  "scripts": {"installation": {"script": "echo v1", "container": "alpine", "entrypoint": "ash"}},
+  "variables": []
+}

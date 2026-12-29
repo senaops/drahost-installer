@@ -1,0 +1,23 @@
+{
+  "meta": {
+    "version": "PTDL_v1"
+  },
+  "name": "Vanilla V1",
+  "author": "eggs@example.com",
+  "description": "Legacy format egg",
+  "startup": "java -jar server.jar",
+  "config": {
+    "files": "{}",
+    "startup": "{\"done\": \"Done\"}",
+    "logs": "{}",
+    "stop": "^C"
+  },
+  "scripts": {
+    "installation": {
+      "script": "echo v1",
+      "container": "alpine",
+      "entrypoint": "ash"
+    }
+  },
+  "variables": []
+}
