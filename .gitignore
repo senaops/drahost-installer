@@ -1,0 +1,22 @@
+# Secrets, local config, logs, backups, temp files
+.env
+.env.*
+*.env
+config/local.conf
+config/*.local.conf
+secrets/
+*.pem
+*.key
+*.log
+logs/
+backups/
+*.tar.gz
+*.bak
+*.tmp
+*.swp
+.DS_Store
+tests/tmp/
+shellcheck.log
+__pycache__/
+*.pyc
+.pytest_cache/

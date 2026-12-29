@@ -1,0 +1,8 @@
+╔══════════════════════════════════════════════════════════════╗
+║                                                              ║
+║                   D R A H O S T   I N S T A L L E R          ║
+║                                                              ║
+║            Pterodactyl Automated Deployment System           ║
+║                                                              ║
+╚══════════════════════════════════════════════════════════════╝
+   Domain: svk.my.id   •   Supported: Ubuntu 22.04 / 24.04 LTS
