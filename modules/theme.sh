@@ -276,14 +276,19 @@ theme_verify_preview() {
     preview_path="${THEME_PREVIEW_PATH:-/drahost-preview/}"
     preview_path="/${preview_path#/}"
     [[ "$preview_path" == */ ]] || preview_path="${preview_path}/"
-    local body="${DRAHOST_TMP}/theme-preview.html" code
-    code=$(curl -sS -L -o "$body" -w '%{http_code}' --connect-timeout 5 --max-time 20 \
-        --resolve "${PANEL_DOMAIN}:${port}:127.0.0.1" "${scheme}://${PANEL_DOMAIN}${preview_path}" 2>/dev/null || true)
-    if [[ "$code" != "200" ]] || ! grep -q 'drahost-preview-notice' "$body" 2>/dev/null; then
-        DRAHOST_LAST_ERROR="theme preview check failed (HTTP ${code:-none} at ${preview_path})"
-        return 1
-    fi
-    return 0
+    local body="${DRAHOST_TMP}/theme-preview.html" code attempt
+    for attempt in 1 2 3; do
+        code=$(curl -sS -L -o "$body" -w '%{http_code}' --connect-timeout 5 --max-time 20 \
+            --resolve "${PANEL_DOMAIN}:${port}:127.0.0.1" "${scheme}://${PANEL_DOMAIN}${preview_path}" 2>/dev/null || true)
+        if [[ "$code" == "200" ]] && grep -q 'drahost-preview-notice' "$body" 2>/dev/null; then
+            return 0
+        fi
+        # A `systemctl reload nginx` right before this check can still be
+        # finishing; retry briefly before reporting a failure.
+        if (( attempt < 3 )); then sleep 1; fi
+    done
+    DRAHOST_LAST_ERROR="theme preview check failed (HTTP ${code:-none} at ${preview_path})"
+    return 1
 }
 
 theme_record_state() {

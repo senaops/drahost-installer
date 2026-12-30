@@ -473,16 +473,67 @@ t_render_template() {
     make_sandbox
     local tpl="${TEST_TMP}/tpl.conf" out
     cat > "$tpl" <<'EOF'
-server_name __DOMAIN__;
-listen __PORT__;
-missing=__MISSING__;
-not-a-token=__NOT-A-TOKEN__;
+# comment without placeholders
+
+server {
+    server_name __DOMAIN__;
+    listen __PORT__;
+    missing=__MISSING__;
+    not-a-token=__NOT-A-TOKEN__;
+    duplicate __DOMAIN__ __PORT__;
+    nested __NESTED__;
+}
 EOF
-    out=$(TPL_DOMAIN="cp.svk.my.id" TPL_PORT="443" render_template "$tpl")
+    out=$(TPL_DOMAIN="cp.svk.my.id" TPL_PORT="443" TPL_NESTED="__DOMAIN__" render_template "$tpl")
     assert_contains "$out" "server_name cp.svk.my.id;" "domain substituted"
     assert_contains "$out" "listen 443;" "port substituted"
     assert_contains "$out" "missing=;" "missing placeholder becomes empty"
     assert_contains "$out" "not-a-token=__NOT-A-TOKEN__;" "non-placeholder kept"
+    assert_contains "$out" "# comment without placeholders" "comment-only line kept"
+    assert_contains "$out" "duplicate cp.svk.my.id 443;" "all placeholders on a line substituted"
+    assert_contains "$out" "nested __DOMAIN__;" "replacement value is not re-expanded"
+    assert_contains "$out" "}" "closing-brace line kept"
+}
+
+# Regression: template lines without placeholders must not trigger the ERR
+# trap inside command substitutions (bogus repeated [FAIL] reports), while real
+# failures in the main shell must still produce the failure report.
+t_err_trap_subshell_is_quiet() {
+    make_sandbox
+    local tpl="${TEST_TMP}/tpl.conf" script="${TEST_TMP}/trap.sh" outfile="${TEST_TMP}/out.conf"
+    cat > "$tpl" <<'EOF'
+# comment without placeholders
+
+server {
+    server_name __DOMAIN__;
+}
+EOF
+    cat > "$script" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+export DRAHOST_ROOT_DIR="$1" DRAHOST_BOOTSTRAPPED=1 DRAHOST_NO_COLOR=1
+source "$1/install.sh"
+trap 'on_err "$LINENO" "$BASH_COMMAND"' ERR
+if [[ "${4:-}" == "main-fail" ]]; then
+    false
+    exit 0
+fi
+TPL_DOMAIN="panel.example.test" render_template "$2" > "$3"
+x=$(false) || x="fallback"
+printf 'X=%s\n' "$x"
+EOF
+    local out rc=0
+    out=$(bash "$script" "$REPO_ROOT" "$tpl" "$outfile" 2>"${TEST_TMP}/err.log") || rc=$?
+    assert_eq "0" "$rc" "subshell ERR trap must not abort the parent shell"
+    assert_contains "$out" "X=fallback" "parent continues after a handled subshell failure"
+    assert_eq "" "$(cat "${TEST_TMP}/err.log")" "no bogus [FAIL] report from subshell ERR trap"
+    assert_contains "$(cat "$outfile")" "server_name panel.example.test;" "template rendered without ERR trap"
+
+    rc=0
+    out=$(bash "$script" "$REPO_ROOT" "$tpl" "$outfile" main-fail 2>&1) || rc=$?
+    assert_ne "0" "$rc" "real main-shell failure still exits non-zero"
+    assert_contains "$out" "[FAIL] Installation failed" "real main-shell failure still prints the report"
+    assert_contains "$out" "stopped at line" "failure report names the failing line"
 }
 
 t_random_and_crypto_helpers() {
@@ -1064,6 +1115,7 @@ run_test "guard_existing_state refuses without --resume" t_guard_existing_state
 run_test "run_logged / run_in_dir_logged capture and redact" t_run_logged_helpers
 run_test "dry_run_skip and write_file_mode" t_dry_run_and_files
 run_test "render_template placeholders" t_render_template
+run_test "ERR trap inside subshells is quiet; main failures reported" t_err_trap_subshell_is_quiet
 run_test "random_hex, random_password, file_sha256, json_escape, urlencode" t_random_and_crypto_helpers
 run_test "banner, stage output helpers" t_banner_and_stage_output
 run_test "require_commands" t_require_commands

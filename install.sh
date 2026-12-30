@@ -262,6 +262,13 @@ acquire_lock() {
 
 on_err() {
     local rc=$? line="${1:-?}" cmd="${2:-?}"
+    # `set -E` makes the ERR trap fire inside command-substitution and other
+    # subshells as well. Exit those children quietly with their status; only
+    # the main shell should print the [FAIL] report and terminate.
+    if [[ "${BASHPID:-$$}" != "$$" ]]; then
+        trap - ERR
+        exit "$(( rc == 0 ? 1 : rc ))"
+    fi
     trap - ERR
     die "Stage '${DRAHOST_STAGE_TITLE:-${DRAHOST_STAGE:-install}}' stopped at line ${line} (${cmd}; exit ${rc})." "${rc:-1}"
 }

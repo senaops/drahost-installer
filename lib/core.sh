@@ -348,13 +348,24 @@ dry_run_skip() {
 # __KEY__ placeholders are replaced with variables named TPL_KEY.
 # ---------------------------------------------------------------------------
 render_template() {
-    local template="$1" line key value
+    local template="$1" line key value rest out varname
     while IFS= read -r line || [[ -n "$line" ]]; do
-        for key in $(grep -oE '__[A-Z0-9_]+__' <<<"$line" | sort -u); do
-            local varname="TPL_${key//__/}"
-            value="${!varname:-}"
-            line="${line//"$key"/"$value"}"
-        done
+        # Pure-bash substitution: avoid a grep pipeline here. Under `set -o
+        # pipefail` grep exits 1 for lines without placeholders, and with
+        # `set -E` that used to trigger the ERR trap inside the command
+        # substitution subshell (spamming bogus [FAIL] reports).
+        if [[ "$line" == *"__"* ]]; then
+            out=""
+            rest="$line"
+            while [[ "$rest" =~ __([A-Z0-9_]+)__ ]]; do
+                key="${BASH_REMATCH[0]}"
+                varname="TPL_${BASH_REMATCH[1]}"
+                value="${!varname:-}"
+                out+="${rest%%"$key"*}${value}"
+                rest="${rest#*"$key"}"
+            done
+            line="${out}${rest}"
+        fi
         printf '%s\n' "$line"
     done < "$template"
 }

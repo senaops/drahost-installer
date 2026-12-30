@@ -4,6 +4,20 @@ All notable changes to DraHost Installer are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.0.3] - 2026-12-30
+
+### Fixed
+
+- Stop bogus repeated `[FAIL] Installation failed` blocks during template
+  rendering (seen at the SSL stage as `Stopped at line 353 (sort -u; exit 1)`
+  with a stale `Last error`). `render_template()` piped through `grep` under
+  `set -o pipefail`; lines without `__PLACEHOLDER__` tokens made `grep` exit 1,
+  firing the inherited ERR trap inside the command-substitution subshell.
+  Rendering is now pure Bash, and `on_err()` exits subshells quietly so only
+  the main shell prints a failure report.
+- Retry the local theme preview verification briefly after `nginx` reload so a
+  reload race does not produce a false `theme preview check failed` warning.
+
 ## [1.0.2] - 2026-12-30
 
 ### Fixed
@@ -100,6 +114,7 @@ Initial public release.
   development environment; the test suite uses mocks and unit tests. See
   `docs/development.md`.
 
+[1.0.3]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.3
 [1.0.2]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.2
 [1.0.1]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.1
 [1.0.0]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.0
