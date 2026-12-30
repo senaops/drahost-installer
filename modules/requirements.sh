@@ -27,6 +27,21 @@ requirements_required_php_extensions() {
     printf '%s\n' json mbstring openssl PDO pdo_mysql posix zip gd bcmath xml curl tokenizer dom
 }
 
+# Print required PHP extensions missing from the given PHP binary (one per line).
+# Extension names are compared case-insensitively because `php -m` prints some
+# extensions in upper case (for example PDO).
+requirements_php_missing_extensions() {
+    local php_bin="${1:-${PHP_BIN:-php}}"
+    local ext loaded
+    loaded=$("$php_bin" -m 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    while IFS= read -r ext; do
+        [[ -z "$ext" ]] && continue
+        if ! grep -qx "${ext,,}" <<< "$loaded"; then
+            printf '%s\n' "$ext"
+        fi
+    done < <(requirements_required_php_extensions)
+}
+
 requirements_apt_update() {
     if dry_run_skip "apt-get update"; then return 0; fi
     log_info "Refreshing APT package lists"
@@ -88,17 +103,11 @@ requirements_install_php() {
     config_set PHP_VERSION "$v"
 
     if ! dry_run_skip "verify PHP ${v} extensions"; then
-        local -a missing=()
-        local ext loaded
-        loaded=$("$PHP_BIN" -m 2>/dev/null | tr '[:upper:]' '[:lower:]')
-        while IFS= read -r ext; do
-            [[ -z "$ext" ]] && continue
-            if ! grep -qx "$ext" <<< "$loaded"; then
-                missing+=("$ext")
-            fi
-        done < <(requirements_required_php_extensions)
-        if (( ${#missing[@]} > 0 )); then
-            warn "PHP ${v} is missing required extension(s): ${missing[*]}"
+        local missing
+        missing=$(requirements_php_missing_extensions "$PHP_BIN" | tr '\n' ' ')
+        missing="${missing% }"
+        if [[ -n "$missing" ]]; then
+            warn "PHP ${v} is missing required extension(s): ${missing}"
             return 1
         fi
         ok "PHP ${v} installed with all required extensions ($PHP_BIN)."

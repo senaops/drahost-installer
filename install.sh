@@ -523,14 +523,11 @@ pipeline_requirements() {
         die "PHP ${PHP_VERSION} binary was not found after installation." 4
     fi
     export PHP_BIN
-    local ext missing=()
-    for ext in $(requirements_required_php_extensions); do
-        if ! "$PHP_BIN" -m 2>/dev/null | grep -qix "$ext"; then
-            missing+=("$ext")
-        fi
-    done
-    if (( ${#missing[@]} > 0 )); then
-        die "PHP ${PHP_VERSION} is missing required extension(s): ${missing[*]}." 4
+    local missing
+    missing=$(requirements_php_missing_extensions "$PHP_BIN" | tr '\n' ' ')
+    missing="${missing% }"
+    if [[ -n "$missing" ]]; then
+        die "PHP ${PHP_VERSION} is missing required extension(s): ${missing}." 4
     fi
     local svc
     for svc in "php${PHP_VERSION}-fpm" nginx mariadb redis-server cron docker; do

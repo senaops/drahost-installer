@@ -4,6 +4,17 @@ All notable changes to DraHost Installer are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-30
+
+### Fixed
+
+- PHP extension verification now compares extension names case-insensitively.
+  `php -m` prints the built-in `PDO` extension in upper case, while the check
+  compared it against a lower-cased module list, falsely reporting `PDO` as
+  missing after PHP 8.3 had installed successfully and aborting the
+  requirements stage. The shared helper is used by both the requirements
+  module and the pipeline check, with a regression test.
+
 ## [1.0.0] - 2026-12-30
 
 Initial public release.
@@ -76,4 +87,5 @@ Initial public release.
   development environment; the test suite uses mocks and unit tests. See
   `docs/development.md`.
 
+[1.0.1]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.1
 [1.0.0]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.0

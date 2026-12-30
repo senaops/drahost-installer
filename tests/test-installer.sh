@@ -530,6 +530,58 @@ t_require_commands() {
 }
 
 # ---------------------------------------------------------------------------
+# PHP extension verification (php -m prints PDO in upper case)
+# ---------------------------------------------------------------------------
+t_php_extension_check_case_insensitive() {
+    local fake="${TEST_TMP}/fake-php"
+    cat > "$fake" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-m" ]]; then
+cat <<'MODS'
+PHP Modules
+[PHP]
+Core
+bcmath
+ctype
+curl
+dom
+fileinfo
+filter
+gd
+hash
+iconv
+json
+libxml
+mbstring
+mysqlnd
+openssl
+pdo_mysql
+PDO
+posix
+readline
+tokenizer
+xml
+zip
+MODS
+fi
+EOF
+    chmod +x "$fake"
+    local missing
+    missing=$(requirements_php_missing_extensions "$fake")
+    assert_eq "" "$missing" "PDO (upper case in php -m) satisfies required PDO extension"
+
+    cat > "$fake" <<'EOF'
+#!/usr/bin/env bash
+printf 'PHP Modules\n[PHP]\njson\nmbstring\n'
+EOF
+    chmod +x "$fake"
+    missing=$(requirements_php_missing_extensions "$fake" | tr '\n' ' ')
+    assert_contains "$missing" "PDO" "missing PDO is reported"
+    assert_contains "$missing" "pdo_mysql" "missing pdo_mysql is reported"
+    assert_contains "$missing" "zip" "missing zip is reported"
+}
+
+# ---------------------------------------------------------------------------
 # JSON helper
 # ---------------------------------------------------------------------------
 t_json_helper() {
@@ -959,6 +1011,7 @@ run_test "render_template placeholders" t_render_template
 run_test "random_hex, random_password, file_sha256, json_escape, urlencode" t_random_and_crypto_helpers
 run_test "banner, stage output helpers" t_banner_and_stage_output
 run_test "require_commands" t_require_commands
+run_test "PHP extension check is case-insensitive (PDO)" t_php_extension_check_case_insensitive
 run_test "json_helper.py get/len/keys/type/validate" t_json_helper
 run_test "env_writer.py permissions, replacements, refusals" t_env_writer
 run_test "update_semver_gt comparisons" t_update_semver_gt
