@@ -774,7 +774,7 @@ EOF
     PANEL_INSTALLED_VERSION="1.15.3"
     local out
     out=$(update_check_versions 2>&1) || _fail "version check failed"
-    assert_contains "$out" "Installed installer : 1.0.0" "installed installer version shown"
+    assert_contains "$out" "Installed installer : ${DRAHOST_VERSION}" "installed installer version shown"
     assert_contains "$out" "Latest installer    : 1.1.0 (update available: install.sh --update --self)" "installer update offered"
     assert_contains "$out" "Panel installed     : v1.15.3" "installed panel version shown"
     assert_contains "$out" "Latest Panel 1.x    : v1.16.0 (opt-in update: install.sh --update --panel)" "panel update offered with opt-in"
@@ -987,6 +987,62 @@ t_bootstrap_reexec_sets_root_dir() {
 }
 
 # ---------------------------------------------------------------------------
+# Panel .env writer: APP_KEY generated before .env sets ENVIRONMENT_ONLY=false
+# ---------------------------------------------------------------------------
+t_panel_env_key_generation() {
+    make_sandbox
+    cat > "${PANEL_DIR}/.env.example" <<'EOF'
+APP_ENV=production
+APP_KEY=
+APP_URL=http://panel.example.com
+APP_ENVIRONMENT_ONLY=true
+DB_PASSWORD=
+HASHIDS_SALT=
+EOF
+    PANEL_DOMAIN="panel.example.test"
+    ADMIN_EMAIL="admin@example.test"
+    DB_PASSWORD="db-secret-value"
+    DB_NAME="panel"
+    DB_USER="pterodactyl"
+    PANEL_GROUP="$(id -gn 2>/dev/null || echo root)"
+    # panel_write_env must not invoke artisan/PHP while APP_KEY is empty:
+    # Pterodactyl boots SettingsServiceProvider (Encrypter) when
+    # APP_ENVIRONMENT_ONLY=false, which fails without an existing key.
+    PHP_BIN="/nonexistent/php-should-not-be-called"
+    local envf="${PANEL_DIR}/.env" key key2
+    panel_write_env || _fail "panel_write_env failed on a fresh Panel .env"
+    assert_file_exists "$envf" ".env written"
+    key=$(grep '^APP_KEY=' "$envf" | cut -d= -f2-)
+    if [[ ! "$key" =~ ^base64:[A-Za-z0-9+/]{43}=$ ]]; then
+        _fail "generated APP_KEY has unexpected format: ${key}"
+    fi
+    assert_eq "1" "$(grep -c '^APP_KEY=' "$envf")" "single APP_KEY entry"
+    assert_contains "$(cat "$envf")" "APP_ENVIRONMENT_ONLY=false" "settings UI enabled"
+    assert_contains "$(cat "$envf")" "APP_URL=https://panel.example.test" "APP_URL uses panel domain"
+    assert_contains "$(cat "$envf")" "DB_PASSWORD=db-secret-value" "DB password preserved"
+    assert_eq "640" "$(stat -c '%a' "$envf" 2>/dev/null || echo '?')" ".env mode is 640"
+
+    # A resumed run keeps the existing key instead of rotating it.
+    panel_write_env >/dev/null 2>&1 || _fail "panel_write_env failed on resume"
+    key2=$(grep '^APP_KEY=' "$envf" | cut -d= -f2-)
+    assert_eq "$key" "$key2" "existing APP_KEY preserved on resume"
+
+    # Repairs the broken intermediate state from v1.0.1: .env exists with an
+    # empty APP_KEY and APP_ENVIRONMENT_ONLY=false.
+    printf 'APP_ENV=production\nAPP_KEY=\nAPP_ENVIRONMENT_ONLY=false\n' > "$envf"
+    panel_write_env >/dev/null 2>&1 || _fail "panel_write_env did not repair an empty APP_KEY"
+    key2=$(grep '^APP_KEY=' "$envf" | cut -d= -f2-)
+    if [[ ! "$key2" =~ ^base64:[A-Za-z0-9+/]{43}=$ ]]; then
+        _fail "repaired APP_KEY has unexpected format: ${key2}"
+    fi
+
+    # Unexpected existing key formats are never silently overwritten.
+    printf 'APP_KEY=plain-invalid-key\n' > "$envf"
+    assert_cmd_fails "non-base64 existing APP_KEY is refused" panel_write_env
+    assert_contains "$CMD_OUT" "not in base64 format" "refusal names the APP_KEY format"
+}
+
+# ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------
 run_test "bash -n, ShellCheck errors, PHP/Python syntax checks" t_syntax_and_static_checks
@@ -1023,5 +1079,6 @@ run_test "update_panel requires explicit confirmation" t_update_panel_noninterac
 run_test "cleanup_runtime and cleanup_harden_permissions" t_cleanup_runtime_and_permissions
 run_test "cleanup_summary reports honest status" t_cleanup_summary_honesty
 run_test "restore requires typed confirmation" t_restore_requires_confirmation_and_rolls_back
+run_test "panel .env generates APP_KEY before APP_ENVIRONMENT_ONLY=false" t_panel_env_key_generation
 
 test_summary "test-installer.sh"

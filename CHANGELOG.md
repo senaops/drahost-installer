@@ -4,6 +4,19 @@ All notable changes to DraHost Installer are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-30
+
+### Fixed
+
+- Panel installation no longer fails at `php artisan key:generate` with
+  `No application encryption key has been specified`. Pterodactyl's
+  `SettingsServiceProvider` resolves the `Encrypter` at boot when
+  `APP_ENVIRONMENT_ONLY=false`, so it crashed while `APP_KEY` was still empty.
+  The installer now generates a valid Laravel `base64:` key (32 random bytes)
+  before writing `.env`, keeps an existing key on resume, repairs an existing
+  `.env` with an empty key, and refuses to overwrite an unexpected non-base64
+  key. Covered by a regression test that runs without PHP/artisan.
+
 ## [1.0.1] - 2026-12-30
 
 ### Fixed
@@ -87,5 +100,6 @@ Initial public release.
   development environment; the test suite uses mocks and unit tests. See
   `docs/development.md`.
 
+[1.0.2]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.2
 [1.0.1]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.1
 [1.0.0]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.0

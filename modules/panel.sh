@@ -140,12 +140,34 @@ _panel_env_read() {
     ' "$file"
 }
 
+# Generate a Laravel application key without booting the application.
+# Equivalent to `php artisan key:generate` for the AES-256-CBC cipher:
+# "base64:" followed by 32 cryptographically random bytes.
+_panel_generate_app_key() {
+    python3 -c 'import base64,secrets; print("base64:" + base64.b64encode(secrets.token_bytes(32)).decode())'
+}
+
 panel_write_env() {
     if dry_run_skip "write Panel .env and generate application key"; then return 0; fi
     local env_file="${PANEL_DIR}/.env" example="${PANEL_DIR}/.env.example"
     local app_key hashids_salt
     app_key=$(_panel_env_read "$env_file" APP_KEY)
     hashids_salt=$(_panel_env_read "$env_file" HASHIDS_SALT)
+
+    # `php artisan key:generate` cannot be used here: panel .env sets
+    # APP_ENVIRONMENT_ONLY=false, so Pterodactyl's SettingsServiceProvider
+    # resolves the Encrypter during boot and fails with "No application
+    # encryption key has been specified" while APP_KEY is still empty.
+    # Generate a valid key up front, keep an existing one on resume, and write
+    # it atomically with the rest of .env before any artisan command runs.
+    if [[ -z "$app_key" ]]; then
+        app_key=$(_panel_generate_app_key) || { die "Failed to generate a Laravel APP_KEY." 4; }
+        if [[ ! "$app_key" =~ ^base64:[A-Za-z0-9+/]{43}=$ ]]; then
+            die "Generated Laravel APP_KEY has an unexpected format." 4
+        fi
+    elif [[ "$app_key" != base64:* ]]; then
+        die "Existing Panel APP_KEY in ${env_file} is not in base64 format; refusing to overwrite it." 4
+    fi
 
     if [[ -z "$hashids_salt" || ${#hashids_salt} -lt 16 ]]; then
         hashids_salt=$(python3 -c 'import secrets,string; a=string.ascii_letters+string.digits; print("".join(secrets.choice(a) for _ in range(32)))')
@@ -200,13 +222,13 @@ panel_write_env() {
     unset DRAHOST_ENV_APP_KEY DRAHOST_ENV_HASHIDS_SALT DRAHOST_ENV_DB_PASSWORD DRAHOST_ENV_APP_SERVICE_AUTHOR DRAHOST_ENV_MAIL_FROM_ADDRESS
     unset DRAHOST_DB_DATABASE DRAHOST_DB_USERNAME DRAHOST_TELEMETRY
 
-    run_in_dir_logged "generate Laravel application key" "$PANEL_DIR" "$PHP_BIN" artisan key:generate --force --no-interaction >/dev/null || {
-        die "php artisan key:generate failed." 4
-    }
     local written_key
     written_key=$(_panel_env_read "$env_file" APP_KEY)
     if [[ -z "$written_key" || "$written_key" != base64:* ]]; then
-        die "Panel APP_KEY was not generated correctly." 4
+        die "Panel APP_KEY was not written correctly." 4
+    fi
+    if [[ "$written_key" != "$app_key" ]]; then
+        die "Panel APP_KEY in ${env_file} does not match the value that was written." 4
     fi
     chown root:"${PANEL_GROUP}" "$env_file" 2>/dev/null || true
     chmod 640 "$env_file"
