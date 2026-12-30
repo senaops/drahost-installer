@@ -4,6 +4,64 @@ All notable changes to DraHost Installer are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-30
+
+### Added
+
+- **Cloudflare Tunnel ingress mode** (`--tunnel`, `--ingress=direct|tunnel` or
+  `INGRESS_MODE=tunnel`). Direct mode remains the default and is unchanged for
+  compatible deployments. Tunnel mode is aimed at servers behind provider NAT
+  where inbound ports 80/443/8080 cannot be opened.
+  - Separate persistent tunnel credential `CF_TUNNEL_TOKEN` (hidden prompt or
+    env). It is validated/decoded, registered for redaction, persisted only in
+    `/etc/drahost/secrets.env` (mode 600) and the cloudflared EnvironmentFile
+    `/etc/drahost/cloudflared.env` (mode 600); the non-secret `CF_TUNNEL_ID` is
+    stored in `config.env`. `CF_API_TOKEN` is still never persisted.
+  - DNS becomes proxied CNAMEs to `<tunnel-id>.cfargotunnel.com`. Existing A
+    records for the panel/node hostnames are replaced (DELETE old A + POST
+    proxied CNAME, because Cloudflare removed in-place A→CNAME type changes
+    from the API on 2026-06-30); unrelated CNAME/AAAA conflicts still require
+    explicit per-record approval. Existing
+    tunnel CNAMEs are retargeted idempotently. Because Cloudflare flattens
+    proxied CNAMEs to edge A/AAAA records, public propagation waits until both
+    hostnames resolve to Cloudflare edge IPs (`CF_EDGE_IPV4_CIDRS`, default
+    timeout `TUNNEL_DNS_PROPAGATION_TIMEOUT=420`) and rejects stale origin IPs.
+  - Wings daemon port defaults to `8443` in tunnel mode (Cloudflare HTTPS
+    ports 2053/2083/2087/2096/8443 are accepted; `8443` is migrated back to
+    `8080` when switching to direct mode). The existing Panel node is updated
+    through the API on resume, and Wings config is regenerated.
+  - Origin TLS uses a generated local CA (`/etc/drahost/tls`, 10 years) added
+    to the system trust store, with 10-year per-domain certificates (SANs:
+    domain, `localhost`, `127.0.0.1`) written to the standard
+    `/etc/letsencrypt/live/<domain>/{fullchain,privkey}.pem` paths. No Certbot
+    issuance or inbound port 80 is needed. Switching back to direct archives
+    the local-CA lineage before Certbot runs; migrating direct → tunnel archives
+    any existing Let's Encrypt lineage and renewal config as
+    `*.pre-tunnel.<timestamp>`.
+  - cloudflared `2026.12.2` (amd64/arm64 pinned SHA-256) installed to
+    `/usr/local/bin/cloudflared` with a `Type=simple` systemd unit using
+    `EnvironmentFile`, restart-on-failure, and start/active verification.
+  - SSL stage verifies the public Panel and Wings endpoints through
+    Cloudflare Tunnel before marking TLS complete, with explicit Zero Trust
+    dashboard instructions when public hostnames are missing.
+  - Firewall required ports omit 80/443 and the daemon port in tunnel mode
+    (only SSH, SFTP and allocation rules remain) and pre-SSL port opening is
+    skipped. Verification, reports and the final summary are tunnel-aware.
+  - `install.sh --tunnel` / `--ingress=MODE`; `ingress_prepare` migrates a
+    resumable installation between modes, persists the mode/port and unmarks
+    `dns`, `node`, `ssl`, `firewall` and `verify` for rerun.
+- New module `modules/tunnel.sh`, template
+  `assets/templates/cloudflared.service.tpl`, and `tests/test-tunnel.sh`
+  covering token parsing/persistence (including env override precedence),
+  ingress migration, local CA/certificate generation/archiving, cloudflared
+  env/unit, tunnel firewall/verify/summary helpers and edge-IP propagation.
+- Tunnel CNAME planning/applying tests in `tests/test-cloudflare.sh`.
+
+### Fixed
+
+- Backup/restore helpers detect origin certificates through `cert_exists_for`
+  instead of hardcoding the Let's Encrypt live directory.
+
 ## [1.0.3] - 2026-12-30
 
 ### Fixed
@@ -114,6 +172,7 @@ Initial public release.
   development environment; the test suite uses mocks and unit tests. See
   `docs/development.md`.
 
+[1.1.0]: https://github.com/senaops/drahost-installer/releases/tag/v1.1.0
 [1.0.3]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.3
 [1.0.2]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.2
 [1.0.1]: https://github.com/senaops/drahost-installer/releases/tag/v1.0.1

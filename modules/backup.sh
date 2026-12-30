@@ -171,7 +171,7 @@ _backup_reload_runtime_config() {
     if [[ -z "${PHP_BIN:-}" ]]; then
         PHP_BIN=$(command -v "php${PHP_VERSION:-8.3}" 2>/dev/null || command -v php 2>/dev/null || true)
     fi
-    if [[ -s "/etc/letsencrypt/live/${PANEL_DOMAIN:-none}/fullchain.pem" ]]; then
+    if cert_exists_for "${PANEL_DOMAIN:-none}" 2>/dev/null; then
         PANEL_SSL_ACTIVE=1; SSL_ACTIVE=1
     fi
     return 0

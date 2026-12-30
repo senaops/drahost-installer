@@ -23,6 +23,7 @@ modules/
   system.sh                    OS/arch/hardware/network/Docker detection, compatibility checks
   domain.sh                    Prompts for panel/node subdomains, validation, preview
   cloudflare.sh                Token validation, zone lookup, DNS plan/apply, propagation
+  tunnel.sh                    Ingress mode selection/migration, tunnel token, local origin CA/certs, cloudflared install/service
   requirements.sh              apt packages, PHP 8.3, MariaDB, Redis, Nginx, Composer, Certbot, Docker
   database.sh                  MariaDB database/user provisioning and checks
   panel.sh                     Panel v1.15.3 install, .env, migrate/seed, admin, API key helpers
@@ -30,7 +31,7 @@ modules/
   eggs.sh                      Egg resolve/validate/import/update/confirm
   wings.sh                     Wings v1.13.6 install, systemd unit, config generation/verification
   node.sh                      Location/node/allocations via Panel API, config.yml
-  ssl.sh                       Certbot, final Nginx HTTPS vhosts, deploy hook, Wings start
+  ssl.sh                       Certbot or tunnel local-CA origin TLS, final Nginx HTTPS vhosts, deploy hook, Wings start
   firewall.sh                  UFW/firewalld detection, add-only rules, verification
   backup.sh                    Backup create/list/restore with rollback
   verify.sh                    Post-install verification and report
@@ -44,6 +45,7 @@ tests/
   test-domain.sh               Subdomain/credential/network validators and prompts
   test-cloudflare.sh           DNS planning, idempotency, conflicts, propagation (mock API)
   test-eggs.sh                 Resolver, extraction, validation (real PHP), import stubs, updates
+  test-tunnel.sh               Tunnel token, ingress migration, local CA/certs, cloudflared unit, tunnel firewall/DNS/verify helpers
   test-installer.sh            CLI, config safety, state, redaction, prompts, JSON/env helpers, updates, cleanup
 docs/                          This documentation
 ```
@@ -125,6 +127,7 @@ bash tests/test-system.sh
 bash tests/test-domain.sh
 bash tests/test-cloudflare.sh
 bash tests/test-eggs.sh
+bash tests/test-tunnel.sh
 bash tests/test-installer.sh
 ```
 
@@ -183,14 +186,15 @@ Configuration is a JSON file passed with `--config`; state goes to
 |------|--------------------|
 | OS/arch/memory/disk checks | Unit tests with fixture os-release data and overridden variables |
 | Subdomain/email/password/memory validation, node settings | Pure unit tests |
-| Cloudflare DNS plan/apply/conflict/propagation | Mock Cloudflare API (stateful) |
+| Cloudflare DNS plan/apply/conflict/propagation (direct A + tunnel CNAME) | Mock Cloudflare API (stateful) |
+| Tunnel token parsing/persistence, ingress migration, local CA/origin certs, cloudflared env/unit, tunnel firewall/DNS/verify helpers | Unit tests with sandboxed paths and stubbed `dig`/commands |
 | Egg resolver/extraction | Local mock HTTP server with real fixture files |
 | Egg JSON validation (PTDL_v1/v2, arrays, invalid cases) | Real `php lib/panel-helper.php validate-egg` when `php` is available |
 | Egg import/update flow | Stubbed `panel_helper_call`, `panel_helper` and `panel_api_call` (checks arguments, result parsing, backups, confirmation logic) |
 | Config parsing, secrets, redaction, prompts, state, cleanup | Unit tests in isolated sandboxes |
 | Update refusals / version selection / digest requirements | Stubbed `curl` shell function returning GitHub release JSON |
 | `json_helper.py`, `env_writer.py` | Real Python execution against temporary files |
-| **Actual Pterodactyl install, Laravel helper commands, Docker, Wings, Nginx/Certbot, systemd, real Cloudflare API** | **Not executed on the development host.** Code paths are written against the official Panel v1.15.3 / Wings v1.13.6 source and APIs. Validate on a disposable Ubuntu 22.04/24.04 VM before production use. |
+| **Actual Pterodactyl install, Laravel helper commands, Docker, Wings, Nginx/Certbot, cloudflared, systemd, real Cloudflare API** | **Not executed on the development host.** Code paths are written against the official Panel v1.15.3 / Wings v1.13.6 source and APIs. Validate on a disposable Ubuntu 22.04/24.04 VM before production use. |
 
 ### Development host rules
 

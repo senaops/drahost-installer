@@ -19,7 +19,7 @@ config_init() {
     # Snapshot environment overrides before defaults/config file are applied.
     local name
     while IFS= read -r name; do
-        [[ "$name" =~ ^(DRAHOST_|CF_|EGG_|THEME_|PANEL_|WINGS_|NODE_|DNS_|LOCATION_|DAEMON_|CERTBOT_|ENABLE_|ADMIN_|ACME_|NGINX_|BACKUP_|CONFIG_|LOG_|BASE_DOMAIN$|PHP_VERSION$|DOCKER_|HTTP_) ]] || continue
+        [[ "$name" =~ ^(DRAHOST_|CF_|EGG_|THEME_|PANEL_|WINGS_|NODE_|DNS_|LOCATION_|DAEMON_|CERTBOT_|ENABLE_|ADMIN_|ACME_|NGINX_|BACKUP_|CONFIG_|LOG_|INGRESS_|TUNNEL_|CLOUDFLARED_|LETSENCRYPT_|LOCAL_|LE_|BASE_DOMAIN$|PHP_VERSION$|DOCKER_|HTTP_|UPDATE_CA_BIN$) ]] || continue
         # Internal paths are re-derived from DRAHOST_* / CONFIG_DIR on every init.
         case "$name" in CONFIG_FILE|STATE_FILE|SECRETS_FILE) continue ;; esac
         _ENV_SNAPSHOT_KEYS+=("$name")
@@ -143,6 +143,21 @@ config_get() {
     printf '%s' "${!key:-}"
 }
 
+# config_file_peek KEY [FILE] - read a value from a config file without
+# mutating shell variables. Prints nothing when the file/key is absent.
+config_file_peek() {
+    local key="$1" file="${2:-$CONFIG_FILE}" line value
+    [[ -f "$file" ]] || return 0
+    line=$(grep -E "^${key}=" "$file" 2>/dev/null | tail -n 1 || true)
+    [[ -n "$line" ]] || return 0
+    value="${line#*=}"
+    if [[ "$value" == \'*\' ]]; then
+        value="${value#\'}"
+        value="${value%\'}"
+    fi
+    printf '%s' "$value"
+}
+
 # Remove a key from a config/state file (default: config.env).
 config_remove_key() {
     local key="$1" file="${2:-$CONFIG_FILE}" tmp
@@ -160,6 +175,9 @@ config_remove_key() {
 # ---------------------------------------------------------------------------
 secrets_load() {
     [[ -f "$SECRETS_FILE" ]] || return 0
+    # An explicitly exported tunnel token (e.g. after recreating the tunnel)
+    # must win over the previously persisted value.
+    local env_tunnel_token="${CF_TUNNEL_TOKEN:-}"
     local perms
     perms=$(stat -c '%a' "$SECRETS_FILE" 2>/dev/null || true)
     if [[ -n "$perms" && "$perms" != "600" && "$perms" != "400" ]]; then
@@ -167,6 +185,10 @@ secrets_load() {
         chmod 600 "$SECRETS_FILE" 2>/dev/null || true
     fi
     config_file_load "$SECRETS_FILE"
+    if [[ -n "$env_tunnel_token" ]]; then
+        CF_TUNNEL_TOKEN="$env_tunnel_token"
+        register_secret "$CF_TUNNEL_TOKEN"
+    fi
     local key value
     while IFS='=' read -r key value; do
         [[ "$key" =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue

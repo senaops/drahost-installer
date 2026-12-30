@@ -2,7 +2,9 @@
 
 **Pterodactyl Automated Deployment System** for `svk.my.id` — a one-command,
 production-oriented installer that provisions a complete Pterodactyl 1.x stack on
-a fresh Ubuntu 22.04 / 24.04 server.
+a fresh Ubuntu 22.04 / 24.04 server. It supports **direct** ingress (default)
+and **Cloudflare Tunnel** ingress (`--tunnel`) for servers behind provider NAT
+where inbound `80/443/8080` cannot be opened.
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
@@ -30,17 +32,17 @@ log (`/var/log/drahost-installer/`), a lock file, resumable state
 | # | Stage | What happens |
 |---|-------|--------------|
 | 1 | Preflight | OS/arch/RAM/disk/systemd checks, public IPv4 detection, foreign Panel / Wings guards |
-| 2 | Config + Cloudflare validation | Ask only **panel** and **node** subdomains (base domain fixed to `svk.my.id`), admin email/username/password, node RAM/disk, Cloudflare API token (hidden input, verified, never persisted), DNS change plan + confirmation |
-| 3 | DNS | Idempotent DNS-only (`proxied=false`) A records via Cloudflare API, then DNS propagation wait |
+| 2 | Config + Cloudflare validation | Ask only **panel** and **node** subdomains (base domain fixed to `svk.my.id`), admin email/username/password, node RAM/disk, Cloudflare API token (hidden input, verified, never persisted) and, in tunnel mode, the tunnel token (hidden, persisted only for `cloudflared`), DNS change plan + confirmation |
+| 3 | DNS | Direct: idempotent DNS-only (`proxied=false`) A records. Tunnel: proxied CNAMEs to `<tunnel-id>.cfargotunnel.com` (existing A records replaced by proxied CNAMEs: delete A + create CNAME), then DNS propagation wait |
 | 4 | Requirements | apt packages, PHP 8.3 + extensions, MariaDB, Redis, Nginx, Composer (signature-verified), Certbot, Docker (official repo) + Docker smoke test |
 | 5 | Database | MariaDB database + least-privilege user with a random password stored only in `/etc/drahost/secrets.env` |
 | 6 | Panel | Pterodactyl **v1.15.3** (SHA-256 verified), Composer install, `.env` written, `artisan migrate --seed --force`, queue worker `pteroq.service`, cron, temporary HTTP vhost |
 | 7 | Theme | Inspects `senaops/drahost-panel` and deploys it **honestly** (see below) |
 | 8 | Eggs | Resolves the configured egg source, validates Pterodactyl egg JSON (PTDL_v1/v2), imports into a nest via Pterodactyl's own import services, confirms via the Panel API |
 | 9 | Wings | Pterodactyl Wings **v1.13.6** (`amd64`/`arm64`, SHA-256 verified), systemd unit written (not started yet) |
-| 10 | Node | Location, node (FQDN = node subdomain), port range allocations and `/etc/pterodactyl/config.yml` created via the Panel Application API with a least-privilege API key |
-| 11 | SSL | Let's Encrypt certificates for panel + node, final Nginx HTTPS config, deploy hook + renewal timer, Wings started, real Panel → Wings and external HTTPS verification |
-| 12 | Firewall | Adds rules without ever resetting existing rules: 80/443, Wings daemon `8080`, SFTP `2022`, game allocation range TCP+UDP, SSH preserved. MariaDB/Redis are never exposed |
+| 10 | Node | Location, node (FQDN = node subdomain), port range allocations and `/etc/pterodactyl/config.yml` created via the Panel Application API with a least-privilege API key. Daemon port `8080` direct, `8443` tunnel (Cloudflare HTTPS port) |
+| 11 | SSL | Direct: Let's Encrypt certificates for panel + node, final Nginx HTTPS config, deploy hook + renewal timer, Wings started, real Panel → Wings and external HTTPS verification. Tunnel: local origin CA + 10-year origin certificates, `cloudflared` installed and started as a systemd service, public Panel/Wings verified through Cloudflare Tunnel, Wings started |
+| 12 | Firewall | Adds rules without ever resetting existing rules: direct — 80/443, Wings daemon `8080`, SFTP `2022`, game allocation range TCP+UDP, SSH preserved. Tunnel — SSH, SFTP and allocations only (inbound web/daemon ports stay closed). MariaDB/Redis are never exposed |
 | 13 | Verify | End-to-end health checks, then final summary and temp-secret cleanup |
 
 See [docs/installation.md](docs/installation.md) for the full walkthrough.
@@ -58,9 +60,17 @@ See [docs/installation.md](docs/installation.md) for the full walkthrough.
   Cloudflare and Let's Encrypt.
 - **Cloudflare:** the `svk.my.id` zone must be active on Cloudflare. Create an
   API token scoped to the zone with **Zone:Read** and **DNS:Edit**.
-- **Network:** ports 80/tcp and 443/tcp reachable (Let's Encrypt), 8080/tcp
-  (Wings daemon) and 2022/tcp (SFTP) open in the cloud provider firewall, game
-  ports (default `25565-25614` TCP+UDP), and SSH preserved.
+- **Network (direct mode):** ports 80/tcp and 443/tcp reachable (Let's
+  Encrypt), 8080/tcp (Wings daemon) and 2022/tcp (SFTP) open in the cloud
+  provider firewall, game ports (default `25565-25614` TCP+UDP), and SSH
+  preserved. If inbound `80/443` are blocked by your provider (NAT VPS), use
+  tunnel mode instead.
+- **Network (tunnel mode):** outbound HTTPS/UDP to Cloudflare only; inbound
+  web/daemon ports are not needed. Requires a Cloudflare Tunnel token and the
+  public hostnames configured in the Zero Trust dashboard
+  (`panel → https://127.0.0.1:443`, `node → https://127.0.0.1:8443`). SFTP and
+  game allocation ports still need provider port forwarding for external
+  clients.
 
 Full details: [docs/requirements.md](docs/requirements.md).
 
@@ -73,12 +83,48 @@ The base domain is always `svk.my.id`. You are asked only for the **panel**
 subdomain and the **node** subdomain (both validated DNS labels, non-empty,
 distinct). Nothing is hard-coded to `panel`/`node`.
 
-### Cloudflare records are DNS-only
-Both records are created/updated as **A records with `proxied=false`**. Wings
-requires a direct connection for its API/websocket and SFTP traffic, so the
-orange-cloud proxy breaks nodes. `CF_PROXIED_PANEL` / `CF_PROXIED_NODE` exist
-for advanced setups, but DNS-only is the default and the recommended
-configuration. See [docs/cloudflare.md](docs/cloudflare.md).
+### Cloudflare records: DNS-only direct, proxied CNAME in tunnel mode
+In the default **direct mode**, both records are created/updated as **A records
+with `proxied=false`**. Wings requires a direct connection for its API/websocket
+and SFTP traffic, and Certbot uses HTTP-01 on port 80. `CF_PROXIED_PANEL` /
+`CF_PROXIED_NODE` exist for advanced setups, but DNS-only is the default and
+the recommended configuration.
+
+In **tunnel mode** (`--tunnel`, `INGRESS_MODE=tunnel`) the records become
+proxied CNAMEs to `<tunnel-id>.cfargotunnel.com`; existing A records are
+replaced by proxied CNAMEs (delete old A, create CNAME, since Cloudflare no
+longer allows in-place A → CNAME type changes via the API). Origin TLS uses a
+local CA generated by the installer (`/etc/drahost/tls`, trusted system-wide)
+because no inbound port is available for Let's Encrypt. `cloudflared` runs
+outbound to Cloudflare. See
+[docs/cloudflare.md](docs/cloudflare.md).
+
+### Cloudflare Tunnel mode
+Tunnel mode is opt-in and direct mode remains the default:
+
+```bash
+sudo -E bash /tmp/drahost-install.sh --tunnel
+sudo -E bash /tmp/drahost-install.sh --resume --tunnel   # migrate an existing direct state
+```
+
+- DNS A records are replaced by proxied CNAMEs targeting
+  `<tunnel-id>.cfargotunnel.com`; Wings daemon port moves from `8080` to
+  `8443` (accepted Cloudflare HTTPS ports: `2053`, `2083`, `2087`, `2096`,
+  `8443`) and the existing Panel node is updated on resume.
+- `CF_TUNNEL_TOKEN` is entered hidden (or via env), validated locally as
+  base64 JSON, and persisted only in mode-0600 files
+  (`/etc/drahost/secrets.env` and `/etc/drahost/cloudflared.env`) because
+  `cloudflared` needs it at boot. `CF_API_TOKEN` is still never persisted.
+- Create the tunnel and its **Public Hostnames** in the Zero Trust dashboard
+  before running: panel host → `https://127.0.0.1:443`, node host →
+  `https://127.0.0.1:8443`. The SSL stage waits for both public endpoints and
+  stops with exact instructions if a hostname is missing.
+- Firewall rules omit inbound `80/443` and the daemon port in tunnel mode.
+  SFTP and game allocation ports remain direct inbound services and still
+  require provider NAT/port forwarding; outbound-only bots (for example
+  WhatsApp bots) work without them.
+- Switching back with `--ingress=direct` archives the local-CA certificates
+  before Certbot runs and returns the daemon port to `8080`.
 
 ### The DraHost theme repository is a static HTML prototype
 `senaops/drahost-panel` currently contains a single static `index.html` demo
@@ -159,6 +205,8 @@ sudo bash install.sh [options]
 | `-y`, `--yes` | Auto-confirm the plan prompt (never destructive confirmations) |
 | `--panel-subdomain=NAME` | Panel subdomain label |
 | `--node-subdomain=NAME` | Node subdomain label |
+| `--tunnel` | Use Cloudflare Tunnel ingress (equivalent to `--ingress=tunnel`) |
+| `--ingress=direct\|tunnel` | Select ingress mode (default `direct`) |
 | `--egg-file=PATH` | Import egg JSON from a local file |
 | `--egg-url=URL` | Override the remote egg source URL for this run |
 | `--keep-temp` | Keep the private temp dir (contains secrets, mode 700) for debugging |
@@ -177,6 +225,8 @@ sudo bash install.sh [options]
 | Variable | Purpose |
 |----------|---------|
 | `CF_API_TOKEN` | Cloudflare API token (Zone:Read + DNS:Edit). Hidden prompt by default; never written to disk or logs |
+| `CF_TUNNEL_TOKEN` | Cloudflare Tunnel connector token (tunnel mode only). Hidden prompt by default; persisted only in mode-0600 `/etc/drahost/secrets.env` and `/etc/drahost/cloudflared.env` |
+| `INGRESS_MODE` | `direct` (default) or `tunnel` (same as `--ingress`) |
 | `PANEL_SUBDOMAIN`, `NODE_SUBDOMAIN` | Subdomain labels for non-interactive runs |
 | `ADMIN_EMAIL`, `ADMIN_USERNAME`, `ADMIN_PASSWORD` | Panel administrator. The password is not stored by the installer |
 | `PUBLIC_IPV4` | Override auto-detected public IPv4 |
@@ -232,7 +282,10 @@ See [docs/troubleshooting.md](docs/troubleshooting.md) for details.
 | Path | Content |
 |------|---------|
 | `/etc/drahost/config.env` | Non-secret configuration (mode 600, dir 700) |
-| `/etc/drahost/secrets.env` | DB password, Panel API key, etc. (mode 600) |
+| `/etc/drahost/secrets.env` | DB password, Panel API key, tunnel token, etc. (mode 600) |
+| `/etc/drahost/cloudflared.env` | `TUNNEL_TOKEN=...` for the cloudflared unit (mode 600, tunnel mode only) |
+| `/etc/drahost/tls/` | Local origin CA key/certificate (mode 700, tunnel mode only) |
+| `/usr/local/bin/cloudflared`, `/etc/systemd/system/cloudflared.service` | Pinned cloudflared binary and unit (tunnel mode only) |
 | `/etc/drahost/state.env` | Resume state (mode 600) |
 | `/var/log/drahost-installer/` | Installer logs (`latest.log` symlink), secrets redacted |
 | `/var/backups/drahost/<type>-<timestamp>/` | Backups including `manifest.txt`, database dump, Panel files, `.env`, Wing config, installer config, egg export, theme preview |
@@ -280,7 +333,7 @@ automatically rolled back to it.
 
 - [docs/installation.md](docs/installation.md) — step-by-step installation, non-interactive use, resume, backups, updates
 - [docs/requirements.md](docs/requirements.md) — OS, hardware, network, DNS, versions and checksums
-- [docs/cloudflare.md](docs/cloudflare.md) — token setup, DNS-only rationale, record handling, conflicts
+- [docs/cloudflare.md](docs/cloudflare.md) — token setup, direct vs tunnel records, Zero Trust public hostnames, conflict handling
 - [docs/troubleshooting.md](docs/troubleshooting.md) — failure modes, logs, exit codes, recovery
 - [docs/development.md](docs/development.md) — project layout, tests, mocks, helper commands, release process
 
@@ -293,7 +346,8 @@ automatically rolled back to it.
     syntax checks, ShellCheck (0 errors; remaining warnings are cross-file
     global usage, SC2034).
   - Unit tests: `tests/test-system.sh`, `tests/test-domain.sh`,
-    `tests/test-cloudflare.sh`, `tests/test-eggs.sh`, `tests/test-installer.sh`.
+    `tests/test-cloudflare.sh`, `tests/test-eggs.sh`, `tests/test-tunnel.sh`,
+    `tests/test-installer.sh` (112 tests total).
   - Simulated with mocks: Cloudflare API, Panel Application API, download
     pages, HTTP responses and failure injection through
     `tests/mocks/mock_server.py`.
@@ -301,10 +355,10 @@ automatically rolled back to it.
     local PHP CLI.
 - **Not executed here (requires a real Ubuntu 22.04/24.04 VM and is outside
   this development host's rules):** actual Pterodactyl Panel installation,
-  Docker/Wings execution, Nginx/Certbot issuance, systemd services, real
-  Cloudflare API calls. These paths are implemented against the official
-  Pterodactyl v1.15.3 / Wings v1.13.6 code and documented APIs but were not
-  end-to-end executed in this environment.
+  Docker/Wings execution, Nginx/Certbot issuance, cloudflared execution,
+  systemd services, real Cloudflare API calls. These paths are implemented
+  against the official Pterodactyl v1.15.3 / Wings v1.13.6 code and documented
+  APIs but were not end-to-end executed in this environment.
 
 See [docs/development.md](docs/development.md) for details and how to run the
 suite.

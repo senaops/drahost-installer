@@ -32,8 +32,17 @@ firewall_sshd_ports() {
 }
 
 # All ports the installer requires. Prints "port/proto" or "start:end/proto".
+# Tunnel mode needs no inbound web/daemon ports: cloudflared connects outbound
+# and reaches Nginx/Wings on loopback. Only SFTP and game allocations remain
+# (they are optional if the provider does not forward them).
 firewall_required_ports() {
     local port
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+        printf '%s/tcp\n' "${WINGS_SFTP_PORT:-2022}"
+        printf '%s:%s/tcp\n' "${NODE_ALLOC_RANGE_START:-25565}" "${NODE_ALLOC_RANGE_END:-25614}"
+        printf '%s:%s/udp\n' "${NODE_ALLOC_RANGE_START:-25565}" "${NODE_ALLOC_RANGE_END:-25614}"
+        return 0
+    fi
     for port in 80 443; do printf '%s/tcp\n' "$port"; done
     printf '%s/tcp\n' "${DAEMON_PORT:-8080}"
     printf '%s/tcp\n' "${WINGS_SFTP_PORT:-2022}"
@@ -95,15 +104,21 @@ firewall_ufw_status_has_port() {
 
 _firewall_show_plan() {
     local p ssh
-    info "Firewall plan (${FIREWALL_KIND:-none active}):"
+    info "Firewall plan (${FIREWALL_KIND:-none active}, ingress ${INGRESS_MODE:-direct}):"
     printf '    SSH (kept reachable): '
     while IFS= read -r ssh; do [[ -n "$ssh" ]] && printf '%s/tcp ' "$ssh"; done < <(firewall_sshd_ports) >&2
     printf '\n' >&2
-    printf '    Web/TLS ............: 80/tcp, 443/tcp\n' >&2
-    printf '    Wings daemon / SFTP : %s/tcp, %s/tcp\n' "${DAEMON_PORT:-8080}" "${WINGS_SFTP_PORT:-2022}" >&2
-    printf '    Game allocations ...: %s-%s TCP+UDP\n' "${NODE_ALLOC_RANGE_START:-25565}" "${NODE_ALLOC_RANGE_END:-25614}" >&2
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+        printf '    Cloudflare Tunnel ..: outbound only; 80/tcp, 443/tcp and daemon %s/tcp stay CLOSED in the firewall\n' "${DAEMON_PORT:-8443}" >&2
+        printf '    SFTP (optional) ....: %s/tcp\n' "${WINGS_SFTP_PORT:-2022}" >&2
+        printf '    Game allocations ...: %s-%s TCP+UDP (optional)\n' "${NODE_ALLOC_RANGE_START:-25565}" "${NODE_ALLOC_RANGE_END:-25614}" >&2
+    else
+        printf '    Web/TLS ............: 80/tcp, 443/tcp\n' >&2
+        printf '    Wings daemon / SFTP : %s/tcp, %s/tcp\n' "${DAEMON_PORT:-8080}" "${WINGS_SFTP_PORT:-2022}" >&2
+        printf '    Game allocations ...: %s-%s TCP+UDP\n' "${NODE_ALLOC_RANGE_START:-25565}" "${NODE_ALLOC_RANGE_END:-25614}" >&2
+    fi
     printf '    Never opened .......: 3306 (MariaDB), 6379 (Redis)\n' >&2
-    log_info "Firewall plan: kind=${FIREWALL_KIND:-none} ssh=$(firewall_sshd_ports | tr '\n' ' ') ports=$(firewall_required_ports | tr '\n' ' ')"
+    log_info "Firewall plan: kind=${FIREWALL_KIND:-none} ingress=${INGRESS_MODE:-direct} ssh=$(firewall_sshd_ports | tr '\n' ' ') ports=$(firewall_required_ports | tr '\n' ' ')"
 }
 
 _firewall_apply_port_rules() {
@@ -137,6 +152,10 @@ _firewall_apply_port_rules() {
 # Called at the start of the SSL stage so Let's Encrypt HTTP-01 can succeed on
 # hosts that already run an active firewall. Never enables an inactive firewall.
 firewall_pre_ssl_allow() {
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+        log_info "Tunnel mode: skipping pre-SSL opening of 80/tcp and 443/tcp."
+        return 0
+    fi
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
         FIREWALL_KIND="ufw"
         _firewall_ufw_allow 80/tcp || return 1
@@ -165,7 +184,11 @@ firewall_enable_ufw() {
     run_logged "ufw default deny incoming" ufw default deny incoming >/dev/null || return 1
     run_logged "ufw default allow outgoing" ufw default allow outgoing >/dev/null || return 1
     run_logged "ufw --force enable" ufw --force enable >/dev/null || return 1
-    ok "UFW enabled (incoming denied by default; SSH, web, Wings and allocation ports allowed)."
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+        ok "UFW enabled (incoming denied by default; only SSH, SFTP and allocation ports allowed; web/daemon ports stay closed for Cloudflare Tunnel)."
+    else
+        ok "UFW enabled (incoming denied by default; SSH, web, Wings and allocation ports allowed)."
+    fi
     return 0
 }
 
@@ -189,13 +212,21 @@ firewall_stage() {
         FIREWALL_KIND="ufw"
         _firewall_show_plan
         _firewall_apply_port_rules || die "Failed to add required UFW rules; existing rules were not modified destructively." 9
-        ok "UFW active: allowed SSH, 80/443, ${DAEMON_PORT}/tcp, ${WINGS_SFTP_PORT}/tcp and ${NODE_ALLOC_RANGE_START}-${NODE_ALLOC_RANGE_END} TCP+UDP (existing rules preserved)."
+        if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+            ok "UFW active: allowed SSH, ${WINGS_SFTP_PORT}/tcp and ${NODE_ALLOC_RANGE_START}-${NODE_ALLOC_RANGE_END} TCP+UDP; 80/443/${DAEMON_PORT} stay closed (Cloudflare Tunnel is outbound; existing rules preserved)."
+        else
+            ok "UFW active: allowed SSH, 80/443, ${DAEMON_PORT}/tcp, ${WINGS_SFTP_PORT}/tcp and ${NODE_ALLOC_RANGE_START}-${NODE_ALLOC_RANGE_END} TCP+UDP (existing rules preserved)."
+        fi
         warn "Docker publishes container ports through iptables and can bypass UFW; only Pterodactyl/Wings containers should run here. MariaDB/Redis are bound to localhost."
     elif (( firewalld_active )); then
         FIREWALL_KIND="firewalld"
         _firewall_show_plan
         _firewall_apply_port_rules || die "Failed to add required firewalld rules; existing rules were not modified destructively." 9
-        ok "firewalld active: allowed SSH, 80/443, ${DAEMON_PORT}/tcp, ${WINGS_SFTP_PORT}/tcp and ${NODE_ALLOC_RANGE_START}-${NODE_ALLOC_RANGE_END} TCP+UDP (existing rules preserved)."
+        if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+            ok "firewalld active: allowed SSH, ${WINGS_SFTP_PORT}/tcp and ${NODE_ALLOC_RANGE_START}-${NODE_ALLOC_RANGE_END} TCP+UDP; 80/443/${DAEMON_PORT} stay closed (Cloudflare Tunnel is outbound; existing rules preserved)."
+        else
+            ok "firewalld active: allowed SSH, 80/443, ${DAEMON_PORT}/tcp, ${WINGS_SFTP_PORT}/tcp and ${NODE_ALLOC_RANGE_START}-${NODE_ALLOC_RANGE_END} TCP+UDP (existing rules preserved)."
+        fi
     else
         # No active firewall detected.
         local do_enable=0

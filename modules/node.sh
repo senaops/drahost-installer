@@ -30,6 +30,11 @@ node_validate_settings() {
         die "Invalid upload size limit '${NODE_UPLOAD_SIZE:-}'." 7
     fi
     validate_port "${DAEMON_PORT:-8080}" || die "Invalid daemon port: $VALIDATE_ERROR" 7
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+        if declare -F tunnel_daemon_port_allowed >/dev/null 2>&1 && ! tunnel_daemon_port_allowed "$DAEMON_PORT"; then
+            die "Tunnel mode requires DAEMON_PORT to be a Cloudflare-supported HTTPS port (2053, 2083, 2087, 2096, 8443); '${DAEMON_PORT}' is not supported." 7
+        fi
+    fi
     validate_port "${WINGS_SFTP_PORT:-2022}" || die "Invalid SFTP port: $VALIDATE_ERROR" 7
     if [[ "$DAEMON_PORT" == "$WINGS_SFTP_PORT" ]]; then
         die "Daemon port and SFTP port must be different (both are ${DAEMON_PORT})." 7

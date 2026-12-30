@@ -303,6 +303,110 @@ t_dry_run_makes_no_writes() {
     DRAHOST_DRY_RUN=0
 }
 
+t_tunnel_cname_convert_and_idempotent() {
+    local tunnel_id="11111111-2222-3333-4444-555555555555"
+    local target="${tunnel_id}.cfargotunnel.com"
+    cf_mock_setup "$CF_TEST_TOKEN" '[
+      {"id":"rec-a-panel","type":"A","name":"cp.svk.my.id","content":"203.0.113.10","proxied":false,"ttl":1},
+      {"id":"rec-a-node","type":"A","name":"node01.svk.my.id","content":"203.0.113.10","proxied":false,"ttl":1}
+    ]'
+    INGRESS_MODE="tunnel"
+    CF_TUNNEL_ID="$tunnel_id"
+    cf_prepare_verified || _fail "prepare verified failed"
+    cloudflare_plan_all || _fail "tunnel plan failed: $CF_API_ERROR"
+    assert_eq "2" "${#CF_PLAN_LINES[@]}" "two tunnel DNS plan lines"
+    assert_contains "${CF_PLAN_LINES[0]}" "convert A record to CNAME" "panel A -> CNAME planned"
+    assert_contains "${CF_PLAN_LINES[0]}" "$target" "panel tunnel target shown"
+    assert_contains "${CF_PLAN_LINES[1]}" "convert A record to CNAME" "node A -> CNAME planned"
+    assert_eq "0" "$CF_PLAN_HAS_CONFLICTS" "A -> CNAME conversion is not a conflict"
+
+    cloudflare_apply_all || _fail "tunnel apply failed: $CF_API_ERROR"
+    assert_eq "0" "$(mock_count_requests PUT '/dns_records/')" "type change does not use PUT"
+    assert_eq "2" "$(mock_count_requests DELETE '/dns_records/')" "old A records deleted (type change via replace)"
+    assert_eq "2" "$(mock_count_requests POST '/dns_records$')" "proxied CNAME records created"
+    assert_eq "CNAME|CNAME" "$(cf_get 'records[0]["type"]' 'records[1]["type"]')" "records converted to CNAME"
+    assert_eq "${target}|${target}" "$(cf_get 'records[0]["content"]' 'records[1]["content"]')" "tunnel CNAME targets"
+    assert_eq "True|True" "$(cf_get 'records[0]["proxied"]' 'records[1]["proxied"]')" "tunnel CNAMEs proxied"
+    assert_eq "2|0|0|2" "$(python3 - "${MOCK_DIR}/requests.jsonl" <<'PY'
+import json, sys
+reqs = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+posts = [r for r in reqs if r["method"] == "POST" and r["path"].endswith("/dns_records")]
+deletes = [r for r in reqs if r["method"] == "DELETE" and "/dns_records/" in r["path"]]
+not_cname = sum(1 for r in posts if r["body"].get("type") != "CNAME")
+not_bool = sum(1 for r in posts if not isinstance(r["body"].get("proxied"), bool))
+not_true = sum(1 for r in posts if r["body"].get("proxied") is not True)
+print(f"{len(posts)}|{not_cname}|{not_bool + not_true}|{len(deletes)}")
+PY
+)" "POST payloads are proxied CNAMEs and A deletes preceded them"
+
+    # Second run is a no-op.
+    cloudflare_plan_all || _fail "second tunnel plan failed"
+    assert_contains "${CF_PLAN_LINES[0]}" "no change" "panel CNAME unchanged"
+    assert_contains "${CF_PLAN_LINES[1]}" "no change" "node CNAME unchanged"
+    cloudflare_apply_all || _fail "second tunnel apply failed"
+    assert_eq "0" "$(mock_count_requests PUT '/dns_records/')" "no PUT on second run"
+    assert_eq "2" "$(mock_count_requests DELETE '/dns_records/')" "no further DELETE on second run"
+    assert_eq "2" "$(mock_count_requests POST '/dns_records$')" "no further POST on second run"
+}
+
+t_tunnel_cname_create_and_conflicts() {
+    local tunnel_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    local target="${tunnel_id}.cfargotunnel.com"
+    cf_mock_setup "$CF_TEST_TOKEN" '[
+      {"id":"rec-other","type":"CNAME","name":"cp.svk.my.id","content":"old.example.com","proxied":true,"ttl":1},
+      {"id":"rec-aaaa","type":"AAAA","name":"node01.svk.my.id","content":"2001:db8::5","proxied":false,"ttl":1}
+    ]'
+    INGRESS_MODE="tunnel"
+    CF_TUNNEL_ID="$tunnel_id"
+    cf_prepare_verified || _fail "prepare verified failed"
+    cloudflare_plan_all || _fail "tunnel plan failed"
+    assert_eq "1" "$CF_PLAN_HAS_CONFLICTS" "unrelated CNAME/AAAA flagged"
+    assert_true "unrelated CNAME shown" plan_lines_contain "replace existing CNAME"
+    assert_true "AAAA shown" plan_lines_contain "AAAA 2001:db8::5"
+
+    DRAHOST_NONINTERACTIVE=1
+    assert_cmd_fails "noninteractive tunnel conflicts abort" cloudflare_apply_all
+    assert_eq "0" "$(mock_count_requests DELETE '/dns_records/')" "nothing deleted noninteractively"
+    assert_eq "0" "$(mock_count_requests POST '/dns_records$')" "nothing created noninteractively"
+    DRAHOST_NONINTERACTIVE=0
+
+    local out
+    out=$(printf 'y\ny\n' | ( cloudflare_apply_all ) 2>&1) || _fail "interactive tunnel apply failed: $out"
+    assert_eq "2" "$(mock_count_requests DELETE '/dns_records/')" "conflicts deleted after approval"
+    assert_eq "2" "$(mock_count_requests POST '/dns_records$')" "CNAME records created"
+    assert_eq "0" "$(mock_count_requests PUT '/dns_records/')" "no PUT expected"
+    assert_eq "CNAME|CNAME|True|True" "$(cf_get 'records[0]["type"]' 'records[1]["type"]' 'records[0]["proxied"]' 'records[1]["proxied"]')" "proxied CNAMEs stored"
+    assert_eq "${target}|${target}" "$(cf_get 'records[0]["content"]' 'records[1]["content"]')" "created CNAMEs point to tunnel"
+
+    # An existing tunnel CNAME for a different tunnel id is updated via PUT.
+    cf_mock_setup "$CF_TEST_TOKEN" '[
+      {"id":"rec-old-tunnel","type":"CNAME","name":"cp.svk.my.id","content":"00000000-0000-0000-0000-000000000000.cfargotunnel.com","proxied":false,"ttl":1}
+    ]'
+    INGRESS_MODE="tunnel"
+    CF_TUNNEL_ID="$tunnel_id"
+    cf_prepare_verified || _fail "prepare verified failed"
+    cloudflare_plan_all || _fail "tunnel update plan failed"
+    assert_eq "0" "$CF_PLAN_HAS_CONFLICTS" "old tunnel CNAME not a conflict"
+    assert_true "old tunnel CNAME updated" plan_lines_contain "update existing CNAME"
+    cloudflare_apply_all || _fail "tunnel update apply failed"
+    assert_eq "0" "$(mock_count_requests DELETE '/dns_records/')" "no deletion needed"
+    assert_eq "1" "$(mock_count_requests PUT '/dns_records/rec-old-tunnel$')" "PUT on old tunnel CNAME"
+    assert_eq "${target}|True" "$(cf_get 'records[0]["content"]' 'records[0]["proxied"]')" "CNAME retargeted to selected tunnel"
+}
+
+t_cname_payload_writer() {
+    make_sandbox
+    local file="${TEST_TMP}/cname-payload.json"
+    _cloudflare_cname_payload "$file" "cp.svk.my.id" "tunnel.cfargotunnel.com" "true"
+    assert_file_mode "$file" "600" "CNAME payload mode 600"
+    assert_eq "CNAME|cp.svk.my.id|tunnel.cfargotunnel.com|True|1|True" "$(python3 - "$file" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print("|".join(str(d[k]) for k in ("type", "name", "content", "proxied", "ttl")) + "|" + str(isinstance(d["proxied"], bool)))
+PY
+)" "CNAME payload fields"
+}
+
 t_payload_writer() {
     make_sandbox
     local file="${TEST_TMP}/payload.json"
@@ -328,6 +432,9 @@ run_test "update existing A record and explicit panel proxy mode" t_update_exist
 run_test "CNAME/AAAA conflicts require explicit confirmation" t_conflicts_require_explicit_confirmation
 run_test "multiple A records are refused without changes" t_multiple_a_refused
 run_test "dry-run performs no DNS writes" t_dry_run_makes_no_writes
+run_test "tunnel CNAME conversion from A records is idempotent" t_tunnel_cname_convert_and_idempotent
+run_test "tunnel CNAME creation, conflicts and retargeting" t_tunnel_cname_create_and_conflicts
+run_test "CNAME record payload writer" t_cname_payload_writer
 run_test "A record payload writer" t_payload_writer
 
 test_summary "test-cloudflare.sh"

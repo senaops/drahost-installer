@@ -133,7 +133,13 @@ die() {
     case "$stage" in
         dns|domain)       printf '  Recovery....: check Cloudflare token permissions (Zone:Read, DNS:Edit) and existing DNS records, then re-run with --resume.\n' >&2 ;;
         panel|requirements) printf '  Recovery....: inspect the log, fix the package/service error, then re-run with --resume. No data is deleted automatically.\n' >&2 ;;
-        node|wings|ssl)   printf '  Recovery....: check the log; DNS must resolve to this server and ports 80/443/8080 must be reachable. Re-run with --resume.\n' >&2 ;;
+        node|wings|ssl)
+            if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+                printf '  Recovery....: check the log; cloudflared must be active and the Cloudflare Zero Trust public hostnames must point to https://127.0.0.1:443 (Panel) and https://127.0.0.1:%s (Wings). Re-run with --resume.\n' "${DAEMON_PORT:-8443}" >&2
+            else
+                printf '  Recovery....: check the log; DNS must resolve to this server and ports 80/443/8080 must be reachable. Re-run with --resume.\n' >&2
+            fi
+            ;;
         *)                printf '  Recovery....: review the log, correct the problem, then re-run with --resume.\n' >&2 ;;
     esac
     exit "$code"

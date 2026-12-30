@@ -92,6 +92,13 @@ domain_show_preview() {
     printf '  %-18s %s\n' "Pterodactyl" "Panel v${PANEL_VERSION} / Wings v${WINGS_VERSION} / PHP ${PHP_VERSION}"
     printf '  %-18s %s\n' "Node resources" "RAM ${mem_display} MiB, disk ${disk_display} MiB, overallocate ${NODE_MEMORY_OVERALLOCATE}% / ${NODE_DISK_OVERALLOCATE}%"
     printf '  %-18s %s\n' "Ports" "daemon ${DAEMON_PORT}/tcp, SFTP ${WINGS_SFTP_PORT}/tcp, allocations ${NODE_ALLOC_RANGE_START}-${NODE_ALLOC_RANGE_END} (TCP+UDP)"
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+        printf '  %-18s %s\n' "Ingress" "Cloudflare Tunnel (outbound cloudflared; Panel origin https://127.0.0.1:443, Wings origin https://127.0.0.1:${DAEMON_PORT})"
+        printf '  %-18s %s\n' "Firewall" "inbound 80/443/${DAEMON_PORT} stay closed; SSH, SFTP ${WINGS_SFTP_PORT} and allocations ${NODE_ALLOC_RANGE_START}-${NODE_ALLOC_RANGE_END} only"
+    else
+        printf '  %-18s %s\n' "Ingress" "direct (DNS-only A records; Let's Encrypt HTTP-01)"
+        printf '  %-18s %s\n' "Firewall" "SSH port(s) kept open; 80, 443, ${DAEMON_PORT}, ${WINGS_SFTP_PORT}, ${NODE_ALLOC_RANGE_START}-${NODE_ALLOC_RANGE_END} allowed via UFW/firewalld"
+    fi
     if [[ -n "${THEME_COMMIT:-}" ]]; then
         printf '  %-18s %s\n' "DraHost theme" "commit ${THEME_COMMIT:0:12} — ${THEME_DEPLOY_SUMMARY:-static preview only (not a Pterodactyl Blade theme)}"
     else
@@ -102,9 +109,12 @@ domain_show_preview() {
     else
         printf '  %-18s %s\n' "Egg" "${EGG_SOURCE_DESC:-${EGG_SOURCE_URL}} (resolved during preflight)"
     fi
-    printf '  %-18s %s\n' "Firewall" "SSH port(s) kept open; 80, 443, ${DAEMON_PORT}, ${WINGS_SFTP_PORT}, ${NODE_ALLOC_RANGE_START}-${NODE_ALLOC_RANGE_END} allowed via UFW/firewalld"
     if (( ${#CF_PLAN_LINES[@]} > 0 )); then
-        printf '  %sDNS changes (Cloudflare, DNS-only)%s\n' "${C_BOLD}" "$C_RESET"
+        if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+            printf '  %sDNS changes (Cloudflare Tunnel proxied CNAMEs)%s\n' "${C_BOLD}" "$C_RESET"
+        else
+            printf '  %sDNS changes (Cloudflare, DNS-only)%s\n' "${C_BOLD}" "$C_RESET"
+        fi
         for line in "${CF_PLAN_LINES[@]}"; do printf '    • %s\n' "$line"; done
     fi
     if (( EXISTING_PANEL == 1 )); then

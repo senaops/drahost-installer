@@ -70,7 +70,7 @@ load_installer_libs() {
     # shellcheck source=/dev/null
     source "${REPO_ROOT}/lib/panel_api.sh"
     local m
-    for m in system domain cloudflare database requirements panel theme eggs wings node ssl firewall backup verify cleanup update; do
+    for m in system domain cloudflare tunnel database requirements panel theme eggs wings node ssl firewall backup verify cleanup update; do
         # shellcheck source=/dev/null
         source "${REPO_ROOT}/modules/${m}.sh"
     done
@@ -109,13 +109,24 @@ make_sandbox() {
     export NGINX_SITES_AVAILABLE="${SANDBOX}/etc/sites-available"
     export NGINX_SITES_ENABLED="${SANDBOX}/etc/sites-enabled"
     export ACME_WEBROOT="${SANDBOX}/www/letsencrypt"
-    mkdir -p "$NGINX_SITES_AVAILABLE" "$NGINX_SITES_ENABLED" "$THEME_NGINX_DIR" "$ACME_WEBROOT"
+    export TUNNEL_ENV_FILE="${SANDBOX}/config/cloudflared.env"
+    export CLOUDFLARED_BIN="${SANDBOX}/bin/cloudflared"
+    export CLOUDFLARED_SERVICE_FILE="${SANDBOX}/etc/systemd/system/cloudflared.service"
+    export LOCAL_TLS_DIR="${SANDBOX}/tls"
+    export LOCAL_CA_TRUST_FILE="${SANDBOX}/trust/drahost-local-ca.crt"
+    export LETSENCRYPT_LIVE_DIR="${SANDBOX}/letsencrypt/live"
+    export LETSENCRYPT_RENEWAL_DIR="${SANDBOX}/letsencrypt/renewal"
+    export LE_DEPLOY_HOOK="${SANDBOX}/letsencrypt/renewal-hooks/deploy/drahost-reload.sh"
+    mkdir -p "$NGINX_SITES_AVAILABLE" "$NGINX_SITES_ENABLED" "$THEME_NGINX_DIR" "$ACME_WEBROOT" \
+        "${SANDBOX}/bin" "${SANDBOX}/etc/systemd/system" "${LETSENCRYPT_LIVE_DIR}" "${LETSENCRYPT_RENEWAL_DIR}"
     export DRAHOST_LOG_FILE="${SANDBOX}/logs/test.log"
     : > "$DRAHOST_LOG_FILE"
     chmod 600 "$DRAHOST_LOG_FILE"
     : > "${DRAHOST_TMP}/.drahost-tmp"
     chmod 600 "${DRAHOST_TMP}/.drahost-tmp"
     unset PANEL_SUBDOMAIN NODE_SUBDOMAIN PANEL_DOMAIN NODE_DOMAIN CF_TOKEN CF_API_TOKEN \
+        INGRESS_MODE CF_TUNNEL_TOKEN CF_TUNNEL_ID CF_TUNNEL_ACCOUNT_ID TLS_PROVIDER \
+        DRAHOST_INGRESS_OVERRIDE TUNNEL_LAST_PUBLIC_CODE TUNNEL_ERROR \
         DRAHOST_DRY_RUN DRAHOST_NONINTERACTIVE DRAHOST_YES DRAHOST_RESUME DRAHOST_KEEP_TEMP 2>/dev/null || true
     export DRAHOST_DRY_RUN=0 DRAHOST_NONINTERACTIVE=0 DRAHOST_YES=0 DRAHOST_RESUME=0 DRAHOST_KEEP_TEMP=0
     config_init

@@ -46,9 +46,10 @@ t_required_tree_and_pinned_versions() {
              modules/system.sh modules/requirements.sh modules/cloudflare.sh modules/domain.sh \
              modules/panel.sh modules/theme.sh modules/eggs.sh modules/database.sh modules/wings.sh \
              modules/node.sh modules/ssl.sh modules/firewall.sh modules/backup.sh modules/verify.sh \
-             modules/cleanup.sh modules/update.sh config/defaults.conf assets/banner.txt \
+             modules/cleanup.sh modules/update.sh modules/tunnel.sh \
+             config/defaults.conf assets/banner.txt assets/templates/cloudflared.service.tpl \
              tests/test-system.sh tests/test-domain.sh tests/test-cloudflare.sh \
-             tests/test-eggs.sh tests/test-installer.sh \
+             tests/test-eggs.sh tests/test-installer.sh tests/test-tunnel.sh \
              docs/installation.md docs/requirements.md docs/troubleshooting.md \
              docs/cloudflare.md docs/development.md; do
         assert_file_exists "${REPO_ROOT}/${f}" "required project file"
@@ -94,6 +95,9 @@ t_cli_direct_modes() {
     assert_contains "$out" "--update" "help lists update"
     assert_contains "$out" "--restore" "help lists restore"
     assert_contains "$out" "--egg-file" "help lists egg override"
+    assert_contains "$out" "--tunnel" "help lists tunnel mode"
+    assert_contains "$out" "--ingress" "help lists ingress option"
+    assert_contains "$out" "CF_TUNNEL_TOKEN" "help documents tunnel token"
     assert_contains "$out" "svk.my.id" "help states fixed base domain"
 
     rc=0; out=$(bash "${REPO_ROOT}/install.sh" --definitely-unknown 2>&1) || rc=$?
@@ -132,10 +136,19 @@ t_parse_cli_flags() {
     assert_eq "update|--check --panel=1.16.0" "$out" "--update passes through updater args"
     out=$( ( source_installer; parse_cli --egg-file /tmp/a.json --egg-url https://x.test/b.json --panel-subdomain p2; printf '%s|%s|%s\n' "$EGG_FILE" "$DRAHOST_EGG_URL" "$PANEL_SUBDOMAIN" ) 2>&1 ) || _fail "space-separated option values failed"
     assert_eq "/tmp/a.json|https://x.test/b.json|p2" "$out" "space-separated option forms"
+    out=$( ( source_installer; parse_cli --tunnel; printf '%s\n' "$INGRESS_MODE" ) 2>&1 ) || _fail "--tunnel flag failed"
+    assert_eq "tunnel" "$out" "--tunnel sets ingress mode"
+    out=$( ( source_installer; INGRESS_MODE=tunnel; parse_cli --ingress=direct; printf '%s\n' "$INGRESS_MODE" ) 2>&1 ) || _fail "--ingress=direct flag failed"
+    assert_eq "direct" "$out" "--ingress=direct sets ingress mode"
+    out=$( ( source_installer; parse_cli --ingress tunnel; printf '%s\n' "$INGRESS_MODE" ) 2>&1 ) || _fail "--ingress tunnel flag failed"
+    assert_eq "tunnel" "$out" "--ingress space form sets ingress mode"
 
     local rc=0
     ( source_installer; parse_cli --node-subdomain ) >/dev/null 2>&1 || rc=$?
     assert_eq "2" "$rc" "missing --node-subdomain value exits 2"
+    rc=0
+    ( source_installer; parse_cli --ingress ) >/dev/null 2>&1 || rc=$?
+    assert_eq "2" "$rc" "missing --ingress value exits 2"
     rc=0
     out=$( ( source_installer; parse_cli --bogus ) 2>&1 ) || rc=$?
     assert_eq "2" "$rc" "parse_cli unknown flag exits 2"
@@ -816,7 +829,7 @@ EOF
         local arg
         for arg in "$@"; do
             case "$arg" in
-                *drahost-installer/releases/latest*) printf '{"tag_name":"v1.1.0"}'; return 0 ;;
+                *drahost-installer/releases/latest*) printf '{"tag_name":"v1.1.1"}'; return 0 ;;
                 *pterodactyl/panel/releases*) printf '%s' "$releases"; return 0 ;;
             esac
         done
@@ -826,7 +839,7 @@ EOF
     local out
     out=$(update_check_versions 2>&1) || _fail "version check failed"
     assert_contains "$out" "Installed installer : ${DRAHOST_VERSION}" "installed installer version shown"
-    assert_contains "$out" "Latest installer    : 1.1.0 (update available: install.sh --update --self)" "installer update offered"
+    assert_contains "$out" "Latest installer    : 1.1.1 (update available: install.sh --update --self)" "installer update offered"
     assert_contains "$out" "Panel installed     : v1.15.3" "installed panel version shown"
     assert_contains "$out" "Latest Panel 1.x    : v1.16.0 (opt-in update: install.sh --update --panel)" "panel update offered with opt-in"
     assert_not_contains "$out" "2.0.0" "2.x never offered"
@@ -943,9 +956,13 @@ t_cleanup_runtime_and_permissions() {
     assert_file_mode "$BACKUP_DIR" "700" "backup dir tightened to 700"
     assert_file_mode "$LOG_DIR" "750" "log dir tightened to 750"
     assert_file_mode "$DRAHOST_LOG_FILE" "640" "log file tightened to 640"
+    printf 'CF_TUNNEL_TOKEN=should-not-live-here\nTUNNEL_TOKEN=also-not-here\n' >> "$DRAHOST_CONFIG_FILE"
+    cleanup_harden_permissions
     local cfg; cfg=$(cat "$DRAHOST_CONFIG_FILE")
     assert_not_contains "$cfg" "DB_PASSWORD=" "secret-like key removed from config"
     assert_not_contains "$cfg" "CF_TOKEN=" "token-like key removed from config"
+    assert_not_contains "$cfg" "CF_TUNNEL_TOKEN=" "tunnel token removed from config"
+    assert_not_contains "$cfg" "TUNNEL_TOKEN=" "TUNNEL_TOKEN removed from config"
     assert_contains "$cfg" "PANEL_SUBDOMAIN=cp" "normal config key kept"
 }
 

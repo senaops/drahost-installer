@@ -130,7 +130,7 @@ source "${DRAHOST_ROOT_DIR}/lib/panel_api.sh"
 # them at load time). config_init re-applies them with environment overrides.
 # shellcheck source=config/defaults.conf
 source "${DRAHOST_ROOT_DIR}/config/defaults.conf"
-for _module in system domain cloudflare database requirements panel theme eggs wings node ssl firewall backup verify cleanup update; do
+for _module in system domain cloudflare tunnel database requirements panel theme eggs wings node ssl firewall backup verify cleanup update; do
     # shellcheck source=/dev/null
     source "${DRAHOST_ROOT_DIR}/modules/${_module}.sh"
 done
@@ -152,6 +152,8 @@ USAGE
 INSTALL OPTIONS
   --dry-run                 Validate inputs and show every action without changing the system
   --resume                  Continue an interrupted installation (completed stages are skipped)
+  --tunnel                  Use Cloudflare Tunnel ingress instead of direct ports 80/443/8080
+  --ingress=MODE            Ingress mode: direct (default) or tunnel
   --noninteractive          Never prompt; values must come from environment/config (requires --yes)
   -y, --yes                 Assume "yes" for the plan confirmation prompt
   --panel-subdomain=NAME    Panel subdomain label (default: prompt; empty is never assumed)
@@ -175,6 +177,9 @@ MODES
 
 KEY ENVIRONMENT VARIABLES
   CF_API_TOKEN              Cloudflare API token (Zone:Read + DNS:Edit); never persisted
+  CF_TUNNEL_TOKEN           Cloudflare Tunnel token (tunnel mode; persisted only as a
+                            mode-0600 secret for cloudflared)
+  INGRESS_MODE=direct|tunnel
   PANEL_SUBDOMAIN, NODE_SUBDOMAIN
   ADMIN_EMAIL, ADMIN_USERNAME, ADMIN_PASSWORD
   EGG_FILE / DRAHOST_EGG_URL, THEME_MODE=auto|preview|skip, ENABLE_UFW=ask|yes|no
@@ -185,8 +190,13 @@ KEY ENVIRONMENT VARIABLES
 NOTES
   * Base domain is fixed to svk.my.id; only the PANEL and NODE subdomain labels are asked.
   * Existing Pterodactyl Panel installations are never overwritten automatically.
-  * Cloudflare records are managed as DNS-only (proxied=false) for the node; panel proxy
-    support exists but DNS-only is recommended for both.
+  * Direct mode (default) creates DNS-only A records and requires inbound ports
+    80/443/8080 (plus SFTP/allocations).
+  * Tunnel mode (--tunnel) creates proxied CNAMEs to <tunnel-id>.cfargotunnel.com and runs
+    cloudflared outbound; no inbound web/daemon ports are needed. You must add the public
+    hostnames (panel -> https://127.0.0.1:443, node -> https://127.0.0.1:<daemon port>)
+    in the Cloudflare Zero Trust dashboard before resuming. SFTP and game allocation ports
+    still require direct inbound reachability if you want to use them.
 EOF
 }
 
@@ -195,6 +205,9 @@ parse_cli() {
         case "$1" in
             --dry-run) DRAHOST_DRY_RUN=1; export DRAHOST_DRY_RUN ;;
             --resume) DRAHOST_RESUME=1; export DRAHOST_RESUME ;;
+            --tunnel) INGRESS_MODE="tunnel"; export INGRESS_MODE ;;
+            --ingress) [[ $# -ge 2 ]] || die "--ingress requires a value (direct|tunnel)" 2; INGRESS_MODE="$2"; export INGRESS_MODE; shift ;;
+            --ingress=*) INGRESS_MODE="${1#*=}"; export INGRESS_MODE ;;
             --noninteractive) DRAHOST_NONINTERACTIVE=1; export DRAHOST_NONINTERACTIVE ;;
             -y|--yes) DRAHOST_YES=1; export DRAHOST_YES ;;
             --debug) DRAHOST_DEBUG=1; export DRAHOST_DEBUG ;;
@@ -457,10 +470,15 @@ pipeline_config() {
     config_set LOCATION_SHORT "$LOCATION_SHORT"
     config_set LOCATION_LONG "$LOCATION_LONG"
     config_set DAEMON_PORT "$DAEMON_PORT"
+    config_set INGRESS_MODE "${INGRESS_MODE:-direct}"
     config_set WINGS_SFTP_PORT "$WINGS_SFTP_PORT"
     config_set NODE_ALLOC_RANGE_START "$NODE_ALLOC_RANGE_START"
     config_set NODE_ALLOC_RANGE_END "$NODE_ALLOC_RANGE_END"
     node_validate_settings || return 1
+
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+        tunnel_ensure_token || return 1
+    fi
 
     # Cloudflare token validation, zone lookup and DNS plan -----------------
     cloudflare_init
@@ -494,6 +512,9 @@ pipeline_config() {
 }
 
 pipeline_dns() {
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+        tunnel_ensure_token || return 1
+    fi
     cloudflare_init
     if [[ -z "${CF_TOKEN:-}" ]]; then
         if (( DRAHOST_NONINTERACTIVE )); then
@@ -508,14 +529,18 @@ pipeline_dns() {
     local line
     for line in "${CF_PLAN_LINES[@]}"; do info "DNS plan: ${line}"; done
     if (( CF_PLAN_HAS_CONFLICTS )); then
-        warn "One or more DNS conflicts need explicit confirmation during apply (existing CNAME/AAAA records are only removed after you approve)."
+        warn "One or more DNS conflicts need explicit confirmation during apply (conflicting existing records are only removed after you approve)."
     fi
     cloudflare_apply_all || return 1
     if ! cloudflare_verify_dns; then
         DRAHOST_LAST_ERROR="${CF_API_ERROR:-DNS propagation check failed}"
         return 1
     fi
-    ok "DNS is live: ${PANEL_DOMAIN} and ${NODE_DOMAIN} -> ${PUBLIC_IPV4} (node is DNS-only)."
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+        ok "DNS is live: ${PANEL_DOMAIN} and ${NODE_DOMAIN} -> ${CF_TUNNEL_ID}.cfargotunnel.com (proxied Cloudflare Tunnel CNAMEs)."
+    else
+        ok "DNS is live: ${PANEL_DOMAIN} and ${NODE_DOMAIN} -> ${PUBLIC_IPV4} (node is DNS-only)."
+    fi
     return 0
 }
 
@@ -689,6 +714,7 @@ mode_config() {
     printf '  %-22s %s\n' "Theme mode" "${THEME_MODE:-auto}"
     printf '  %-22s %s\n' "Egg source" "${EGG_FILE:-${DRAHOST_EGG_URL:-${EGG_SOURCE_URL}}}"
     printf '  %-22s %s\n' "UFW enable policy" "${ENABLE_UFW:-ask}"
+    printf '  %-22s %s\n' "Ingress mode" "${INGRESS_MODE:-direct}"
     if panel_is_ours; then
         printf '\n  %sPanel installed at %s (managed by DraHost Installer).%s\n' "$C_GREEN" "$PANEL_DIR" "$C_RESET"
         printf '  Domain settings are locked after installation. Use --resume, --verify or --update.\n'
@@ -818,6 +844,7 @@ main() {
         install)
             banner
             guard_existing_state
+            ingress_prepare
             pipeline_run
             ;;
         config)   mode_config ;;

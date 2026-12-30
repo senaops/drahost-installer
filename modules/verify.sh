@@ -41,6 +41,15 @@ verify_check_config() {
     else
         verify_fail "Domain configuration invalid: $VALIDATE_ERROR"
     fi
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+        if tunnel_daemon_port_allowed "${DAEMON_PORT:-}"; then
+            verify_pass "Ingress: Cloudflare Tunnel (cloudflared outbound; local origins https://127.0.0.1:443 and https://127.0.0.1:${DAEMON_PORT})"
+        else
+            verify_fail "Ingress: tunnel mode requires a Cloudflare-supported HTTPS port (2053, 2083, 2087, 2096, 8443); got '${DAEMON_PORT:-}'"
+        fi
+    else
+        verify_pass "Ingress: direct (DNS-only records, Let's Encrypt, Wings port ${DAEMON_PORT:-8080})"
+    fi
     if [[ "${PANEL_VERSION:-}" == 1.* && "${WINGS_VERSION:-}" == 1.* ]]; then
         verify_pass "Pinned versions: Panel v${PANEL_VERSION}, Wings v${WINGS_VERSION}, PHP ${PHP_VERSION}"
     else
@@ -264,8 +273,17 @@ verify_check_wings() {
 }
 
 verify_check_ssl() {
-    local domain
+    local domain tunnel_mode=0
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then tunnel_mode=1; fi
     for domain in "$PANEL_DOMAIN" "$NODE_DOMAIN"; do
+        if (( tunnel_mode )); then
+            if tunnel_origin_cert_valid "$domain"; then
+                verify_pass "Tunnel origin certificate for ${domain} is signed by the local CA, valid, and covers ${domain}, localhost and 127.0.0.1 (expires $(cert_not_after "$domain"))"
+            else
+                verify_fail "Tunnel origin certificate for ${domain} is missing, expires soon, or is not signed by the local CA with the required SANs"
+            fi
+            continue
+        fi
         if cert_exists_for "$domain"; then
             if _cert_valid_at_least "$domain" "$SSL_CERT_CHECK_DAYS"; then
                 verify_pass "TLS certificate for ${domain} is valid for at least ${SSL_CERT_CHECK_DAYS} days (expires $(cert_not_after "$domain"))"
@@ -275,21 +293,31 @@ verify_check_ssl() {
         else
             verify_fail "TLS certificate for ${domain} is missing"
         fi
-        if [[ -f "/etc/letsencrypt/renewal/${domain}.conf" ]]; then
+        if [[ -f "${LETSENCRYPT_RENEWAL_DIR:-/etc/letsencrypt/renewal}/${domain}.conf" ]]; then
             verify_pass "Certbot renewal configuration exists for ${domain}"
         else
             verify_fail "Certbot renewal configuration missing for ${domain}"
         fi
     done
-    if systemctl is-enabled --quiet certbot.timer 2>/dev/null && systemctl is-active --quiet certbot.timer 2>/dev/null; then
-        verify_pass "certbot.timer is enabled and active (automatic renewal scheduled)"
+    if (( tunnel_mode )); then
+        local ca="${LOCAL_TLS_DIR:-/etc/drahost/tls}/ca.crt"
+        local trust="${LOCAL_CA_TRUST_FILE:-/usr/local/share/ca-certificates/drahost-local-ca.crt}"
+        if [[ -s "$ca" && -s "$trust" ]] && cmp -s "$ca" "$trust"; then
+            verify_pass "Local origin CA is installed in the system trust store (${trust})"
+        else
+            verify_fail "Local origin CA trust file is missing or does not match ${ca}"
+        fi
     else
-        verify_fail "certbot.timer is not enabled/active; automatic renewal is not scheduled"
-    fi
-    if [[ -x "$LE_DEPLOY_HOOK" ]]; then
-        verify_pass "Certbot deploy hook installed (${LE_DEPLOY_HOOK})"
-    else
-        verify_fail "Certbot deploy hook missing (${LE_DEPLOY_HOOK})"
+        if systemctl is-enabled --quiet certbot.timer 2>/dev/null && systemctl is-active --quiet certbot.timer 2>/dev/null; then
+            verify_pass "certbot.timer is enabled and active (automatic renewal scheduled)"
+        else
+            verify_fail "certbot.timer is not enabled/active; automatic renewal is not scheduled"
+        fi
+        if [[ -x "$LE_DEPLOY_HOOK" ]]; then
+            verify_pass "Certbot deploy hook installed (${LE_DEPLOY_HOOK})"
+        else
+            verify_fail "Certbot deploy hook missing (${LE_DEPLOY_HOOK})"
+        fi
     fi
     # Confirm Certificate chain via live TLS handshake with hostname verification.
     if command -v openssl >/dev/null 2>&1; then
@@ -302,6 +330,9 @@ verify_check_ssl() {
             verify_fail "Could not complete a TLS handshake with Nginx on port 443 for ${PANEL_DOMAIN}"
         fi
     fi
+    if (( tunnel_mode )); then
+        return 0
+    fi
     # Ensure Cloudflare proxy status does not break Wings: from public DNS the
     # node must be DNS-only unless it is a plain A record (no Cloudflare edge).
     local node_ip
@@ -312,6 +343,63 @@ verify_check_ssl() {
         verify_warn "Public DNS for ${NODE_DOMAIN} resolves to ${node_ip} (expected ${PUBLIC_IPV4}); check Cloudflare DNS-only/propagation"
     else
         verify_warn "Could not resolve ${NODE_DOMAIN} publicly from this host"
+    fi
+}
+
+verify_check_tunnel() {
+    [[ "${INGRESS_MODE:-direct}" == "tunnel" ]] || return 0
+    local env_file="${TUNNEL_ENV_FILE:-/etc/drahost/cloudflared.env}"
+    local mode target panel_ips node_ips
+    if [[ -f "$env_file" ]]; then
+        mode=$(stat -c '%a' "$env_file" 2>/dev/null || echo missing)
+        if [[ "$mode" == "600" || "$mode" == "400" ]]; then
+            verify_pass "cloudflared environment file ${env_file} has mode ${mode}"
+        else
+            verify_fail "cloudflared environment file ${env_file} mode is '${mode}' (expected 600)"
+        fi
+        if grep -q '^TUNNEL_TOKEN=.\+' "$env_file" 2>/dev/null; then
+            verify_pass "cloudflared environment file contains TUNNEL_TOKEN (persistent tunnel credential)"
+        else
+            verify_fail "cloudflared environment file ${env_file} does not contain TUNNEL_TOKEN"
+        fi
+    else
+        verify_fail "cloudflared environment file ${env_file} is missing"
+    fi
+    if systemctl is-active --quiet cloudflared.service 2>/dev/null && systemctl is-enabled --quiet cloudflared.service 2>/dev/null; then
+        verify_pass "cloudflared.service is active and enabled at boot"
+    else
+        verify_fail "cloudflared.service is not active/enabled"
+    fi
+    if [[ -z "${CF_TUNNEL_ID:-}" ]]; then
+        CF_TUNNEL_ID=$(config_get CF_TUNNEL_ID 2>/dev/null || true)
+    fi
+    if target=$(cloudflare_tunnel_target); then
+        # Proxied CNAMEs are flattened by Cloudflare, so public DNS returns
+        # Cloudflare edge A records instead of the CNAME target.
+        panel_ips=$(dns_lookup_a "$PANEL_DOMAIN" 1.1.1.1 2>/dev/null | sort -u | tr '\n' ' ' || true)
+        node_ips=$(dns_lookup_a "$NODE_DOMAIN" 1.1.1.1 2>/dev/null | sort -u | tr '\n' ' ' || true)
+        if cloudflare_answers_are_edge "${panel_ips% }"; then
+            verify_pass "Public DNS: ${PANEL_DOMAIN} resolves to Cloudflare edge IPs (${panel_ips% }) via proxied CNAME -> ${target}"
+        else
+            verify_fail "Public DNS: ${PANEL_DOMAIN} does not resolve to Cloudflare edge IPs (got '${panel_ips% }'); expected proxied CNAME -> ${target}"
+        fi
+        if cloudflare_answers_are_edge "${node_ips% }"; then
+            verify_pass "Public DNS: ${NODE_DOMAIN} resolves to Cloudflare edge IPs (${node_ips% }) via proxied CNAME -> ${target}"
+        else
+            verify_fail "Public DNS: ${NODE_DOMAIN} does not resolve to Cloudflare edge IPs (got '${node_ips% }'); expected proxied CNAME -> ${target}"
+        fi
+    else
+        verify_fail "CF_TUNNEL_ID is missing; cannot verify Cloudflare Tunnel DNS targets"
+    fi
+    if tunnel_wait_public_panel 3 2; then
+        verify_pass "Panel is reachable publicly through Cloudflare Tunnel (https://${PANEL_DOMAIN}/ -> HTTP 200)"
+    else
+        verify_fail "Panel is not reachable through Cloudflare Tunnel (https://${PANEL_DOMAIN}/ last HTTP '${TUNNEL_LAST_PUBLIC_CODE:-none}'); check cloudflared logs and the Zero Trust public hostname -> https://127.0.0.1:443"
+    fi
+    if tunnel_wait_public_status "https://${NODE_DOMAIN}:${DAEMON_PORT}/api/system" 401 3 2; then
+        verify_pass "Wings is reachable publicly through Cloudflare Tunnel (https://${NODE_DOMAIN}:${DAEMON_PORT}/api/system -> HTTP 401)"
+    else
+        verify_fail "Wings is not reachable through Cloudflare Tunnel (https://${NODE_DOMAIN}:${DAEMON_PORT}/api/system last HTTP '${TUNNEL_LAST_PUBLIC_CODE:-none}'); check cloudflared logs and the Zero Trust public hostname -> https://127.0.0.1:${DAEMON_PORT}"
     fi
 }
 
@@ -394,16 +482,43 @@ PY
 }
 
 verify_check_firewall() {
-    local ufw_active=0 fw_active=0
+    local ufw_active=0 fw_active=0 tunnel=0
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then ufw_active=1; fi
     if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then fw_active=1; fi
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then tunnel=1; fi
 
     if (( ufw_active )); then
         if firewall_verify_rules ufw; then
-            verify_pass "UFW is active and allows 80/443, Wings daemon/SFTP and game allocation ports"
+            if (( tunnel )); then
+                verify_pass "UFW is active and allows SSH, SFTP and game allocation ports (web/daemon ports stay closed for Cloudflare Tunnel)"
+            else
+                verify_pass "UFW is active and allows 80/443, Wings daemon/SFTP and game allocation ports"
+            fi
         else
-            verify_fail "UFW is active but some required ports are not allowed (see warnings above)"
+            if (( tunnel )); then
+                verify_fail "UFW is active but some required tunnel-mode rules are missing (see warnings above)"
+            else
+                verify_fail "UFW is active but some required ports are not allowed (see warnings above)"
+            fi
         fi
+    elif (( fw_active )); then
+        if firewall_verify_rules firewalld; then
+            if (( tunnel )); then
+                verify_pass "firewalld is active and allows SSH, SFTP and game allocation ports (web/daemon ports stay closed for Cloudflare Tunnel)"
+            else
+                verify_pass "firewalld is active and allows 80/443, Wings daemon/SFTP and game allocation ports"
+            fi
+        else
+            if (( tunnel )); then
+                verify_fail "firewalld is active but some required tunnel-mode rules are missing (see warnings above)"
+            else
+                verify_fail "firewalld is active but some required ports are not allowed (see warnings above)"
+            fi
+        fi
+    else
+        verify_warn "No active firewall (UFW/firewalld) detected; firewall rules were not verified"
+    fi
+    if (( ufw_active )); then
         local tmp="${DRAHOST_TMP}/verify-ufw.txt"
         ufw status 2>/dev/null > "$tmp" || true
         local ssh_ok=1 ssh
@@ -418,14 +533,6 @@ verify_check_firewall() {
         if grep -Eq '(^|[[:space:]])(3306|6379)(/tcp)?[[:space:]]+ALLOW' "$tmp"; then
             verify_warn "UFW contains an explicit ALLOW rule for MariaDB/Redis (3306/6379); review it"
         fi
-    elif (( fw_active )); then
-        if firewall_verify_rules firewalld; then
-            verify_pass "firewalld is active and allows 80/443, Wings daemon/SFTP and game allocation ports"
-        else
-            verify_fail "firewalld is active but some required ports are not allowed"
-        fi
-    else
-        verify_warn "No active firewall (UFW/firewalld) detected; firewall rules were not verified"
     fi
     if command -v database_public_exposure_check >/dev/null 2>&1; then
         if database_public_exposure_check >/dev/null 2>&1; then
@@ -435,7 +542,7 @@ verify_check_firewall() {
         fi
     fi
     local listener
-    listener=$(ss -ltnH 2>/dev/null | awk '$4 ~ /:8080$/ {print $4}' | head -1 || true)
+    listener=$(ss -ltnH 2>/dev/null | awk -v p=":${DAEMON_PORT}$" '$4 ~ p {print $4}' | head -1 || true)
     if [[ -n "$listener" ]]; then
         verify_pass "Wings daemon is listening on port ${DAEMON_PORT}"
     else
@@ -456,6 +563,7 @@ verify_write_report() {
         printf 'Generated: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
         printf 'Installer: %s\n' "${DRAHOST_VERSION:-unknown}"
         printf 'Panel: v%s  Wings: v%s\n' "${PANEL_VERSION:-?}" "${WINGS_VERSION:-?}"
+        printf 'Ingress: %s\n' "${INGRESS_MODE:-direct}"
         printf 'Panel URL: https://%s\n' "${PANEL_DOMAIN:-?}"
         printf 'Node FQDN: %s:%s\n' "${NODE_DOMAIN:-?}" "${DAEMON_PORT:-?}"
         printf '\nSummary: PASS=%d WARN=%d FAIL=%d\n\n' "$VERIFY_PASS" "$VERIFY_WARN" "$VERIFY_FAIL"
@@ -485,6 +593,9 @@ verify_run() {
         verify_fail "Could not obtain a Panel Application API key for verification"
     fi
     verify_check_ssl
+    if [[ "${INGRESS_MODE:-direct}" == "tunnel" ]]; then
+        verify_check_tunnel
+    fi
     verify_check_theme
     verify_check_firewall
     verify_write_report
@@ -506,7 +617,7 @@ verify_prepare_runtime() {
     if [[ -z "${PHP_BIN:-}" ]]; then
         PHP_BIN=$(command -v "php${PHP_VERSION:-8.3}" 2>/dev/null || command -v php 2>/dev/null || true)
     fi
-    if [[ -s "/etc/letsencrypt/live/${PANEL_DOMAIN:-none}/fullchain.pem" ]]; then PANEL_SSL_ACTIVE=1; SSL_ACTIVE=1; fi
+    if cert_exists_for "${PANEL_DOMAIN:-none}" 2>/dev/null; then PANEL_SSL_ACTIVE=1; SSL_ACTIVE=1; fi
     # Ensure external context needed by checks is present.
     if [[ -z "${PUBLIC_IPV4:-}" ]]; then PUBLIC_IPV4=$(system_detect_public_ipv4 2>/dev/null || true); fi
     if [[ -z "${NODE_ID:-}" ]]; then NODE_ID=$(config_get NODE_ID 2>/dev/null || true); fi
